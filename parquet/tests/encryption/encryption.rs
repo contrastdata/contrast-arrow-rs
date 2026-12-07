@@ -30,7 +30,6 @@ use arrow::array::*;
 use arrow::error::Result as ArrowResult;
 use arrow_array::{Int32Array, RecordBatch};
 use arrow_schema::{DataType as ArrowDataType, DataType, Field, Schema};
-use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelection,
@@ -46,6 +45,68 @@ use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::parser::parse_message_type;
 use std::fs::File;
 use std::sync::Arc;
+
+#[test]
+fn test_encryption_properties_key_debug_redaction() {
+    let footer_key = b"SYNTHETIC-FOOTER".to_vec();
+    let column_key = b"SYNTHETIC-COLUMN".to_vec();
+    let footer_key_metadata = b"footer-key-id".to_vec();
+    let column_key_metadata = b"column-key-id".to_vec();
+    let properties = FileEncryptionProperties::builder(footer_key.clone())
+        .with_footer_key_metadata(footer_key_metadata.clone())
+        .with_column_key_and_metadata(
+            "private_column",
+            column_key.clone(),
+            column_key_metadata.clone(),
+        )
+        .build()
+        .unwrap();
+
+    for output in [format!("{properties:?}"), format!("{properties:#?}")] {
+        let compact: String = output.split_whitespace().collect();
+        for key in [&footer_key, &column_key] {
+            let key_debug: String = format!("{key:?}").split_whitespace().collect();
+            assert!(!compact.contains(&key_debug));
+        }
+        assert!(output.contains("FileEncryptionProperties"));
+        assert!(output.contains("private_column"));
+    }
+
+    assert_eq!(properties.footer_key(), &footer_key);
+    assert_eq!(properties.footer_key_metadata(), Some(&footer_key_metadata));
+    assert_eq!(
+        properties.column_keys(),
+        (
+            vec!["private_column".to_string()],
+            vec![column_key],
+            vec![column_key_metadata],
+        )
+    );
+}
+
+#[test]
+fn test_writer_properties_key_debug_redaction() {
+    let footer_key = b"SYNTHETIC-FOOTER".to_vec();
+    let column_key = b"SYNTHETIC-COLUMN".to_vec();
+    let encryption = FileEncryptionProperties::builder(footer_key.clone())
+        .with_column_key("private_column", column_key.clone())
+        .build()
+        .unwrap();
+    let builder = WriterProperties::builder().with_file_encryption_properties(encryption);
+    let builder_debug = [format!("{builder:?}"), format!("{builder:#?}")];
+    let properties = builder.build();
+    for output in builder_debug
+        .into_iter()
+        .chain([format!("{properties:?}"), format!("{properties:#?}")])
+    {
+        let compact: String = output.split_whitespace().collect();
+        for key in [&footer_key, &column_key] {
+            let key_debug: String = format!("{key:?}").split_whitespace().collect();
+            assert!(!compact.contains(&key_debug));
+        }
+        assert!(output.contains("private_column"));
+    }
+}
 
 #[test]
 fn test_non_uniform_encryption_plaintext_footer() {
@@ -265,7 +326,7 @@ fn test_aes_ctr_encryption() {
             _ => {
                 panic!("Expected ParquetError::NYI");
             }
-        };
+        }
     }
 
     aes_ctr_encryption(AES_128_FOOTER_KEY, AES_128_COLUMN_NAME_KEYS);
@@ -632,7 +693,7 @@ fn uniform_encryption_roundtrip(
                 .unwrap()
                 .values()
                 .iter()
-                .cloned()
+                .copied()
         })
         .collect();
 
@@ -645,7 +706,7 @@ fn uniform_encryption_roundtrip(
                 .unwrap()
                 .values()
                 .iter()
-                .cloned()
+                .copied()
         })
         .collect();
 
@@ -744,7 +805,7 @@ fn uniform_encryption_page_skipping(page_index: bool) -> parquet::errors::Result
                 .unwrap()
                 .values()
                 .iter()
-                .cloned()
+                .copied()
         })
         .collect();
 
@@ -757,7 +818,7 @@ fn uniform_encryption_page_skipping(page_index: bool) -> parquet::errors::Result
                 .unwrap()
                 .values()
                 .iter()
-                .cloned()
+                .copied()
         })
         .collect();
 
@@ -784,7 +845,7 @@ fn test_write_non_uniform_encryption() {
         let file = File::open(path).unwrap();
 
         let decryption_properties = FileDecryptionProperties::builder(footer_key.to_vec())
-            .with_column_keys(column_names.to_vec(), column_keys.clone())
+            .with_column_keys(column_names.clone(), column_keys.clone())
             .unwrap()
             .build()
             .unwrap();
@@ -1048,9 +1109,7 @@ fn write_and_read_stats(
 
     let props = WriterProperties::builder()
         .with_file_encryption_properties(encryption_properties)
-        // TODO: enable bloom filters when supported
-        // https://github.com/apache/arrow-rs/issues/12166
-        //.set_bloom_filter_enabled(true)
+        .set_bloom_filter_enabled(true)
         .build();
 
     let temp_file = tempfile::tempfile().unwrap();
@@ -1076,10 +1135,8 @@ fn write_and_read_stats(
                 assert_eq!(column_stats.min_bytes_opt(), Some(expected_min.as_slice()));
                 assert_eq!(column_stats.max_bytes_opt(), Some(expected_max.as_slice()));
             }
-            // Enable when bloom filters supported
-            // https://github.com/apache/arrow-rs/issues/12166
-            // assert!(column.bloom_filter_offset().is_some());
-            // assert!(column.bloom_filter_length().is_some());
+            assert!(column.bloom_filter_offset().is_some());
+            assert!(column.bloom_filter_length().is_some());
         } else {
             assert!(column.statistics().is_none());
             assert!(column.page_encoding_stats().is_none());
@@ -1094,7 +1151,7 @@ fn write_and_read_stats(
 
     // Check column statistics produced at write time are available in full
     let row_group = metadata.row_group(0);
-    for column in row_group.columns().iter() {
+    for column in row_group.columns() {
         check_column_stats(column, true);
     }
 
@@ -1110,94 +1167,6 @@ fn write_and_read_stats(
     for (column, stats_expected) in row_group.columns().iter().zip(expect_stats) {
         check_column_stats(column, *stats_expected);
     }
-}
-
-/// Returns a batch with two Int32 columns, "x" and "z"
-fn bloom_filter_test_batch() -> RecordBatch {
-    let values = Arc::new(Int32Array::from(vec![8, 3, 4, 19, 5]));
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("x", DataType::Int32, true),
-        Field::new("z", DataType::Int32, true),
-    ]));
-    RecordBatch::try_new(schema, vec![values.clone(), values]).unwrap()
-}
-
-/// Writing a bloom filter for an encrypted column is not supported, and must
-/// error rather than silently writing the bloom filter in plaintext
-#[test]
-fn test_write_bloom_filter_for_encrypted_column_errors() {
-    let footer_key = AES_128_FOOTER_KEY.to_vec();
-    let column_key = AES_128_COLUMN_KEYS[0].to_vec();
-    let batch = bloom_filter_test_batch();
-
-    let encryption_properties = FileEncryptionProperties::builder(footer_key.clone())
-        .with_column_key("x", column_key.clone())
-        .build()
-        .unwrap();
-
-    // Bloom filters enabled for all columns results in an error
-    let props = WriterProperties::builder()
-        .with_file_encryption_properties(Arc::clone(&encryption_properties))
-        .set_bloom_filter_enabled(true)
-        .build();
-    let err = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        "NYI: Encryption is not currently supported with bloom filters, \
-                 but bloom filters are enabled for encrypted column 'x'"
-    );
-
-    // Uniform encryption (all columns encrypted) also results in an error
-    let uniform_properties = FileEncryptionProperties::builder(footer_key.clone())
-        .build()
-        .unwrap();
-    let props = WriterProperties::builder()
-        .with_file_encryption_properties(uniform_properties)
-        .set_bloom_filter_enabled(true)
-        .build();
-    let err = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap_err();
-    assert!(matches!(err, ParquetError::NYI(_)), "{err}");
-
-    let decryption_properties = FileDecryptionProperties::builder(footer_key.clone())
-        .with_column_key("x", column_key.clone())
-        .build()
-        .unwrap();
-
-    // However, we can write bloom filters for unencrypted columns even when
-    // some are still encrypted.
-    let props = WriterProperties::builder()
-        .with_file_encryption_properties(encryption_properties)
-        .set_column_bloom_filter_enabled("z".into(), true)
-        .build();
-
-    let mut output = Vec::new();
-    let mut writer = ArrowWriter::try_new(&mut output, batch.schema(), Some(props)).unwrap();
-    writer.write(&batch).unwrap();
-    writer.close().unwrap();
-
-    let options =
-        ArrowReaderOptions::default().with_file_decryption_properties(decryption_properties);
-    let builder =
-        ParquetRecordBatchReaderBuilder::try_new_with_options(Bytes::from(output), options)
-            .unwrap();
-
-    let row_group = builder.metadata().row_group(0);
-    assert!(row_group.column(0).bloom_filter_offset().is_none());
-    assert!(row_group.column(1).bloom_filter_offset().is_some()); // wrote bloom filter
-
-    let sbbf = builder
-        .get_row_group_column_bloom_filter(0, 1)
-        .unwrap()
-        .expect("bloom filter for column z");
-    assert!(sbbf.check(&19_i32));
-    assert!(!sbbf.check(&42_i32));
-
-    let batches = builder
-        .build()
-        .unwrap()
-        .collect::<ArrowResult<Vec<_>>>()
-        .unwrap();
-    assert_eq!(batches, vec![batch.clone()]);
 }
 
 #[test]
@@ -1229,8 +1198,8 @@ fn test_write_uniform_encryption() {
 }
 
 #[test]
-fn test_write_non_uniform_encryption_column_missmatch() {
-    fn write_non_uniform_encryption_column_missmatch(
+fn test_write_non_uniform_encryption_column_mismatch() {
+    fn write_non_uniform_encryption_column_mismatch(
         footer_key: &[u8],
         column_keys: &[(&str, &[u8])],
         encryption_column_keys: &[(&str, &[u8])],
@@ -1280,13 +1249,13 @@ fn test_write_non_uniform_encryption_column_missmatch() {
         );
     }
 
-    write_non_uniform_encryption_column_missmatch(
+    write_non_uniform_encryption_column_mismatch(
         AES_128_FOOTER_KEY,
         AES_128_COLUMN_NAME_KEYS,
         AES_128_COLUMN_NAME_KEYS,
     );
 
-    write_non_uniform_encryption_column_missmatch(
+    write_non_uniform_encryption_column_mismatch(
         AES_256_FOOTER_KEY,
         AES_256_COLUMN_NAME_KEYS,
         AES_256_COLUMN_NAME_KEYS,

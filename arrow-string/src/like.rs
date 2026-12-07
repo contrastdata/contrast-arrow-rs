@@ -304,7 +304,7 @@ fn string_apply<'a, T: StringArrayType<'a> + 'a>(
     r_s: bool,
     r_v: Option<&'a dyn AnyDictionaryArray>,
 ) -> Result<BooleanArray, ArrowError> {
-    let l_len = l_v.map(|l| l.len()).unwrap_or(l.len());
+    let l_len = l_v.map_or_else(|| l.len(), |l| l.len());
     if r_s {
         let idx = match r_v {
             Some(dict) if dict.null_count() != 0 => return Ok(BooleanArray::new_null(l_len)),
@@ -374,7 +374,7 @@ fn vectored_iter<'a, T: StringArrayType<'a> + 'a>(
     let nulls = a_v.nulls();
     let keys = a_v.normalized_keys();
     keys.into_iter().enumerate().map(move |(idx, key)| {
-        if nulls.map(|n| n.is_null(idx)).unwrap_or_default() || a.is_null(key) {
+        if nulls.is_some_and(|n| n.is_null(idx)) || a.is_null(key) {
             return None;
         }
         Some(a.value(key))
@@ -474,7 +474,8 @@ mod tests {
     /// - `StringViewArray`
     /// - `DictionaryArray`
     macro_rules! test_utf8 {
-        ($test_name:ident, $left:expr, $right:expr, $op:expr, $expected:expr) => {
+        ($(#[$attr:meta])* $test_name:ident, $left:expr, $right:expr, $op:expr, $expected:expr) => {
+            $(#[$attr])*
             #[test]
             fn $test_name() {
                 let expected = BooleanArray::from($expected);
@@ -564,7 +565,8 @@ mod tests {
     /// - `StringViewArray`
     /// - `DictionaryArray`
     macro_rules! test_utf8_scalar {
-        ($test_name:ident, $left:expr, $right:expr, $op:expr, $expected:expr) => {
+        ($(#[$attr:meta])* $test_name:ident, $left:expr, $right:expr, $op:expr, $expected:expr) => {
+            $(#[$attr])*
             #[test]
             fn $test_name() {
                 let expected = BooleanArray::from($expected);
@@ -629,7 +631,7 @@ mod tests {
                 assert_eq!(res, expected);
 
                 let left_binary = $left.iter().map(|x| x.as_bytes()).collect::<Vec<&[u8]>>();
-                let right_binary = $right.as_bytes();
+                let right_binary: &[u8] = $right.as_ref();
 
                 let left = BinaryArray::from(left_binary.clone());
                 let right = BinaryArray::from_iter_values([right_binary]);
@@ -671,6 +673,7 @@ mod tests {
     );
 
     test_utf8_scalar!(
+        #[cfg_attr(miri, ignore)] // Takes too long
         test_utf8_array_like_scalar_escape_testing,
         vec![
             "varchar(255)",
@@ -826,6 +829,7 @@ mod tests {
     );
 
     test_utf8_scalar!(
+        #[cfg_attr(miri, ignore)] // Takes too long
         test_utf8_array_like_scalar_one,
         vec![
             "arrow",
@@ -880,6 +884,7 @@ mod tests {
     );
 
     test_utf8_scalar!(
+        #[cfg_attr(miri, ignore)] // Takes too long
         test_utf8_array_nlike_escape_testing,
         vec![
             "varchar(255)",
@@ -964,6 +969,7 @@ mod tests {
     );
 
     test_utf8_scalar!(
+        #[cfg_attr(miri, ignore)] // Takes too long
         test_utf8_array_nlike_scalar_one,
         vec![
             "arrow",
@@ -978,6 +984,7 @@ mod tests {
     );
 
     test_utf8!(
+        #[cfg_attr(miri, ignore)] // Takes too long
         test_utf8_array_ilike,
         vec![
             "arrow",
@@ -994,6 +1001,7 @@ mod tests {
     );
 
     test_utf8_scalar!(
+        #[cfg_attr(miri, ignore)] // Takes too long
         ilike_utf8_scalar_escape_testing,
         vec![
             "varchar(255)",
@@ -1064,6 +1072,7 @@ mod tests {
 
     // We only implement loose matching
     test_utf8_scalar!(
+        #[cfg_attr(miri, ignore)] // Takes too long
         test_utf8_array_ilike_unicode,
         vec![
             "FFkoß",
@@ -1082,6 +1091,7 @@ mod tests {
     );
 
     test_utf8_scalar!(
+        #[cfg_attr(miri, ignore)] // Takes too long
         test_utf8_array_ilike_unicode_starts,
         vec![
             "FFkoßsdlkdf",
@@ -1103,6 +1113,7 @@ mod tests {
     );
 
     test_utf8_scalar!(
+        #[cfg_attr(miri, ignore)] // Takes too long
         test_utf8_array_ilike_unicode_ends,
         vec![
             "sdlkdfFFkoß",
@@ -1124,6 +1135,7 @@ mod tests {
     );
 
     test_utf8_scalar!(
+        #[cfg_attr(miri, ignore)] // Takes too long
         test_utf8_array_ilike_unicode_contains,
         vec![
             "sdlkdfFkoßsdfs",
@@ -1173,6 +1185,7 @@ mod tests {
     );
 
     test_utf8_scalar!(
+        #[cfg_attr(miri, ignore)] // Takes too long
         test_utf8_array_ilike_unicode_complex,
         vec![
             "sdlkdfFooßsdfs",
@@ -1218,6 +1231,7 @@ mod tests {
     );
 
     test_utf8_scalar!(
+        #[cfg_attr(miri, ignore)] // Takes too long
         test_utf8_array_ilike_scalar_one,
         vec![
             "arrow",
@@ -1232,6 +1246,7 @@ mod tests {
     );
 
     test_utf8!(
+        #[cfg_attr(miri, ignore)] // Takes too long
         test_utf8_array_nilike,
         vec![
             "arrow",
@@ -1248,6 +1263,7 @@ mod tests {
     );
 
     test_utf8_scalar!(
+        #[cfg_attr(miri, ignore)] // Takes too long
         nilike_utf8_scalar_escape_testing,
         vec![
             "varchar(255)",
@@ -1317,6 +1333,7 @@ mod tests {
     );
 
     test_utf8_scalar!(
+        #[cfg_attr(miri, ignore)] // Takes too long
         test_utf8_array_nilike_scalar_one,
         vec![
             "arrow",
@@ -1356,6 +1373,7 @@ mod tests {
     );
 
     test_utf8_scalar!(
+        #[cfg_attr(miri, ignore)] // Takes too long
         test_utf8_scalar_nullable_nlike,
         vec![
             Some("Earth"),
@@ -1428,6 +1446,7 @@ mod tests {
     );
 
     #[test]
+    #[cfg_attr(miri, ignore)] // Takes too long
     fn string_null_like_pattern() {
         // Different patterns have different execution code paths
         for pattern in &[
@@ -1474,6 +1493,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)] // Takes too long
     fn string_view_null_like_pattern() {
         // Different patterns have different execution code paths
         for pattern in &[
@@ -1586,6 +1606,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)] // Takes too long
     fn like_column_of_patterns() {
         // Every row has a pattern of its own, as in a join on `s LIKE o || '_%'`:
         // compiling a regex for each row took far longer than the matching.
@@ -1605,6 +1626,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)] // Takes too long
     fn like_escape() {
         // (value, pattern, expected)
         let test_cases = vec![
@@ -1846,6 +1868,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)] // Takes too long
     fn like_escape_many() {
         // (value, pattern, expected)
         let test_cases = vec![

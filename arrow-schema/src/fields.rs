@@ -177,6 +177,22 @@ impl Fields {
                         return Ok(None);
                     }
                 }
+                ListView(child) => {
+                    let fields = filter_field(child, filter)?;
+                    if let Some(fields) = fields {
+                        ListView(fields)
+                    } else {
+                        return Ok(None);
+                    }
+                }
+                LargeListView(child) => {
+                    let fields = filter_field(child, filter)?;
+                    if let Some(fields) = fields {
+                        LargeListView(fields)
+                    } else {
+                        return Ok(None);
+                    }
+                }
                 Map(child, ordered) => {
                     let fields = filter_field(child, filter)?;
                     if let Some(fields) = fields {
@@ -196,10 +212,7 @@ impl Fields {
                 Struct(fields) => {
                     let filtered: Result<Vec<_>, _> =
                         fields.iter().map(|f| filter_field(f, filter)).collect();
-                    let filtered: Fields = filtered?
-                        .iter()
-                        .filter_map(|f| f.as_ref().cloned())
-                        .collect();
+                    let filtered: Fields = filtered?.iter().filter_map(|f| f.clone()).collect();
 
                     if filtered.is_empty() {
                         return Ok(None);
@@ -212,10 +225,8 @@ impl Fields {
                         .iter()
                         .map(|(id, f)| filter_field(f, filter).map(|f| f.map(|f| (id, f))))
                         .collect();
-                    let filtered: UnionFields = filtered?
-                        .iter()
-                        .filter_map(|f| f.as_ref().cloned())
-                        .collect();
+                    let filtered: UnionFields =
+                        filtered?.iter().filter_map(|f| f.clone()).collect();
 
                     if filtered.is_empty() {
                         return Ok(None);
@@ -250,10 +261,7 @@ impl Fields {
             .iter()
             .map(|f| filter_field(f, &mut filter))
             .collect();
-        let filtered = filtered?
-            .iter()
-            .filter_map(|f| f.as_ref().cloned())
-            .collect();
+        let filtered = filtered?.iter().filter_map(|f| f.clone()).collect();
         Ok(filtered)
     }
 }
@@ -620,7 +628,7 @@ impl UnionFields {
         let mut output: Vec<_> = self.iter().map(|(id, f)| (id, f.clone())).collect();
         for (field_type_id, from_field) in other.iter() {
             let mut is_new_field = true;
-            for (self_type_id, self_field) in output.iter_mut() {
+            for (self_type_id, self_field) in &mut output {
                 if from_field == self_field {
                     // If the nested fields in two unions are the same, they must have same
                     // type id.
@@ -706,9 +714,13 @@ mod tests {
             ),
             Field::new_map(
                 "g",
-                "entries",
-                Field::new("keys", DataType::LargeUtf8, false),
-                Field::new("values", DataType::Int32, true),
+                Field::MAP_ENTRIES_FIELD_DEFAULT_NAME,
+                Field::new(
+                    Field::MAP_KEY_FIELD_DEFAULT_NAME,
+                    DataType::LargeUtf8,
+                    false,
+                ),
+                Field::new(Field::MAP_VALUE_FIELD_DEFAULT_NAME, DataType::Int32, true),
                 false,
                 false,
             ),
@@ -730,8 +742,16 @@ mod tests {
             Field::new(
                 "i",
                 DataType::RunEndEncoded(
-                    Arc::new(Field::new("run_ends", DataType::Int32, false)),
-                    Arc::new(Field::new("values", DataType::Struct(floats.clone()), true)),
+                    Arc::new(Field::new(
+                        Field::REE_RUN_ENDS_FIELD_DEFAULT_NAME,
+                        DataType::Int32,
+                        false,
+                    )),
+                    Arc::new(Field::new(
+                        Field::REE_VALUES_FIELD_DEFAULT_NAME,
+                        DataType::Struct(floats.clone()),
+                        true,
+                    )),
                 ),
                 false,
             ),
@@ -761,8 +781,16 @@ mod tests {
             &Field::new(
                 "i",
                 DataType::RunEndEncoded(
-                    Arc::new(Field::new("run_ends", DataType::Int32, false)),
-                    Arc::new(Field::new("values", floats_a.clone(), true)),
+                    Arc::new(Field::new(
+                        Field::REE_RUN_ENDS_FIELD_DEFAULT_NAME,
+                        DataType::Int32,
+                        false
+                    )),
+                    Arc::new(Field::new(
+                        Field::REE_VALUES_FIELD_DEFAULT_NAME,
+                        floats_a.clone(),
+                        true
+                    )),
                 ),
                 false,
             )
@@ -796,6 +824,76 @@ mod tests {
         // Propagate error
         let r = fields.try_filter_leaves(|_, _| Err(ArrowError::SchemaError("error".to_string())));
         assert!(r.is_err());
+    }
+
+    #[test]
+    fn test_filter_list_view() {
+        let floats = Fields::from(vec![
+            Field::new("a", DataType::Float32, false),
+            Field::new("b", DataType::Float32, false),
+        ]);
+        let fields = Fields::from(vec![
+            Field::new(
+                "lv_struct",
+                DataType::ListView(Arc::new(Field::new(
+                    "floats",
+                    DataType::Struct(floats.clone()),
+                    true,
+                ))),
+                true,
+            ),
+            Field::new(
+                "llv_struct",
+                DataType::LargeListView(Arc::new(Field::new(
+                    "floats",
+                    DataType::Struct(floats.clone()),
+                    true,
+                ))),
+                false,
+            ),
+            Field::new(
+                "lv_prim",
+                DataType::ListView(Arc::new(Field::new_list_field(DataType::Int32, false))),
+                true,
+            ),
+            Field::new(
+                "llv_prim",
+                DataType::LargeListView(Arc::new(Field::new_list_field(DataType::Int64, true))),
+                false,
+            ),
+        ]);
+
+        let floats_a = DataType::Struct(vec![floats[0].clone()].into());
+
+        // Filter by leaf field name "a" inside nested structs of ListView and LargeListView
+        let r = fields.filter_leaves(|_, f| f.name() == "a");
+        assert_eq!(r.len(), 2);
+        assert_eq!(
+            r[0].as_ref(),
+            &Field::new(
+                "lv_struct",
+                DataType::ListView(Arc::new(Field::new("floats", floats_a.clone(), true))),
+                true,
+            )
+        );
+        assert_eq!(
+            r[1].as_ref(),
+            &Field::new(
+                "llv_struct",
+                DataType::LargeListView(Arc::new(Field::new("floats", floats_a, true))),
+                false,
+            )
+        );
+
+        // Parent ListView/LargeListView fields are not leaves themselves
+        let r = fields.filter_leaves(|_, f| f.name() == "lv_struct" || f.name() == "llv_struct");
+        assert_eq!(r.len(), 0);
+
+        // Leaf indices: 0,1 (lv_struct.floats.a,b), 2,3 (llv_struct.floats.a,b), 4 (lv_prim.item), 5 (llv_prim.item)
+        let r = fields.filter_leaves(|idx, _| idx == 4 || idx == 5);
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0], fields[2]);
+        assert_eq!(r[1], fields[3]);
     }
 
     #[test]
@@ -962,7 +1060,7 @@ mod tests {
     #[test]
     fn test_union_fields_try_from_fields_too_many() {
         let many_fields: Vec<_> = (0..200)
-            .map(|i| Field::new(format!("field{}", i), DataType::Int32, false))
+            .map(|i| Field::new(format!("field{i}"), DataType::Int32, false))
             .collect();
         let res = UnionFields::try_from_fields(many_fields);
         assert!(res.is_err());
@@ -976,7 +1074,7 @@ mod tests {
     #[test]
     fn test_union_fields_try_from_fields_max_valid() {
         let fields: Vec<_> = (0..=i8::MAX)
-            .map(|i| Field::new(format!("field{}", i), DataType::Int32, false))
+            .map(|i| Field::new(format!("field{i}"), DataType::Int32, false))
             .collect();
         let res = UnionFields::try_from_fields(fields);
         assert!(res.is_ok());
@@ -990,7 +1088,7 @@ mod tests {
     fn test_union_fields_try_from_fields_over_max() {
         // 129 fields should fail
         let fields: Vec<_> = (0..129)
-            .map(|i| Field::new(format!("field{}", i), DataType::Int32, false))
+            .map(|i| Field::new(format!("field{i}"), DataType::Int32, false))
             .collect();
         let res = UnionFields::try_from_fields(fields);
         assert!(res.is_err());
@@ -1020,6 +1118,18 @@ mod tests {
         ]);
         assert!(res.is_ok());
         assert_eq!(res.unwrap().len(), 3);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "invalid arguments passed: InvalidArgumentError(\"type ids must be non-negative: -1\")"
+    )]
+    fn test_union_fields_from_iter_should_validate() {
+        let fields: Vec<(i8, FieldRef)> = vec![
+            (0, Arc::new(Field::new("a", DataType::Int32, true))),
+            (-1, Arc::new(Field::new("a", DataType::Int32, true))),
+        ];
+        UnionFields::from_iter(fields);
     }
 
     #[cfg(feature = "serde")]
@@ -1056,17 +1166,5 @@ mod tests {
                 .contains("type ids must be non-negative: -1"),
             "{err}"
         );
-    }
-
-    #[test]
-    #[should_panic(
-        expected = "invalid arguments passed: InvalidArgumentError(\"type ids must be non-negative: -1\")"
-    )]
-    fn test_union_fields_from_iter_should_validate() {
-        let fields: Vec<(i8, FieldRef)> = vec![
-            (0, Arc::new(Field::new("a", DataType::Int32, true))),
-            (-1, Arc::new(Field::new("a", DataType::Int32, true))),
-        ];
-        UnionFields::from_iter(fields);
     }
 }

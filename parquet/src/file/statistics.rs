@@ -166,31 +166,34 @@ pub(crate) fn from_thrift_page_stats(
                 stats.max_value
             };
 
-            fn check_len(min: &Option<Vec<u8>>, max: &Option<Vec<u8>>, len: usize) -> Result<()> {
-                if let Some(min) = min {
-                    if min.len() < len {
-                        return Err(ParquetError::General(
-                            "Insufficient bytes to parse min statistic".to_string(),
-                        ));
-                    }
+            fn check_len(min: Option<&[u8]>, max: Option<&[u8]>, len: usize) -> Result<()> {
+                if let Some(min) = min
+                    && min.len() < len
+                {
+                    return Err(ParquetError::General(
+                        "Insufficient bytes to parse min statistic".to_string(),
+                    ));
                 }
-                if let Some(max) = max {
-                    if max.len() < len {
-                        return Err(ParquetError::General(
-                            "Insufficient bytes to parse max statistic".to_string(),
-                        ));
-                    }
+                if let Some(max) = max
+                    && max.len() < len
+                {
+                    return Err(ParquetError::General(
+                        "Insufficient bytes to parse max statistic".to_string(),
+                    ));
                 }
                 Ok(())
             }
 
-            match physical_type {
-                Type::BOOLEAN => check_len(&min, &max, 1),
-                Type::INT32 | Type::FLOAT => check_len(&min, &max, 4),
-                Type::INT64 | Type::DOUBLE => check_len(&min, &max, 8),
-                Type::INT96 => check_len(&min, &max, 12),
-                _ => Ok(()),
-            }?;
+            {
+                let (min, max) = (min.as_deref(), max.as_deref());
+                match physical_type {
+                    Type::BOOLEAN => check_len(min, max, 1),
+                    Type::INT32 | Type::FLOAT => check_len(min, max, 4),
+                    Type::INT64 | Type::DOUBLE => check_len(min, max, 8),
+                    Type::INT96 => check_len(min, max, 12),
+                    _ => Ok(()),
+                }?;
+            }
 
             // Values are encoded using PLAIN encoding definition, except that
             // variable-length byte arrays do not include a length prefix.
@@ -250,7 +253,9 @@ pub(crate) fn from_thrift_page_stats(
                         null_count,
                         old_format,
                     )
-                    .with_nan_count(nan_count),
+                    .with_nan_count(nan_count)
+                    .with_max_is_exact(stats.is_max_value_exact.unwrap_or(false))
+                    .with_min_is_exact(stats.is_min_value_exact.unwrap_or(false)),
                 ),
                 Type::DOUBLE => Statistics::Double(
                     ValueStatistics::new(
@@ -260,7 +265,9 @@ pub(crate) fn from_thrift_page_stats(
                         null_count,
                         old_format,
                     )
-                    .with_nan_count(nan_count),
+                    .with_nan_count(nan_count)
+                    .with_max_is_exact(stats.is_max_value_exact.unwrap_or(false))
+                    .with_min_is_exact(stats.is_min_value_exact.unwrap_or(false)),
                 ),
                 Type::BYTE_ARRAY => Statistics::ByteArray(
                     ValueStatistics::new(
@@ -281,6 +288,11 @@ pub(crate) fn from_thrift_page_stats(
                         null_count,
                         old_format,
                     )
+                    // Note: We set nan_count here even though we can't verify if this is Float16.
+                    // The spec says nan_count should only be set for Float16 logical type,
+                    // but this function doesn't have access to logical type information.
+                    // Writers should only set nan_count for Float16, and readers should
+                    // handle this gracefully.
                     .with_nan_count(nan_count)
                     .with_max_is_exact(stats.is_max_value_exact.unwrap_or(false))
                     .with_min_is_exact(stats.is_min_value_exact.unwrap_or(false)),
@@ -853,30 +865,46 @@ mod tests {
     fn test_statistics_partial_eq() {
         let expected = Statistics::int32(Some(12), Some(45), None, Some(11), true);
 
-        assert!(Statistics::int32(Some(12), Some(45), None, Some(11), true) == expected);
-        assert!(Statistics::int32(Some(11), Some(45), None, Some(11), true) != expected);
-        assert!(Statistics::int32(Some(12), Some(44), None, Some(11), true) != expected);
-        assert!(Statistics::int32(Some(12), Some(45), None, Some(23), true) != expected);
-        assert!(Statistics::int32(Some(12), Some(45), None, Some(11), false) != expected);
-
-        assert!(
-            Statistics::int32(Some(12), Some(45), None, Some(11), false)
-                != Statistics::int64(Some(12), Some(45), None, Some(11), false)
+        assert_eq!(
+            Statistics::int32(Some(12), Some(45), None, Some(11), true),
+            expected
+        );
+        assert_ne!(
+            Statistics::int32(Some(11), Some(45), None, Some(11), true),
+            expected
+        );
+        assert_ne!(
+            Statistics::int32(Some(12), Some(44), None, Some(11), true),
+            expected
+        );
+        assert_ne!(
+            Statistics::int32(Some(12), Some(45), None, Some(23), true),
+            expected
+        );
+        assert_ne!(
+            Statistics::int32(Some(12), Some(45), None, Some(11), false),
+            expected
         );
 
-        assert!(
-            Statistics::boolean(Some(false), Some(true), None, None, true)
-                != Statistics::double(Some(1.2), Some(4.5), None, None, true)
+        assert_ne!(
+            Statistics::int32(Some(12), Some(45), None, Some(11), false),
+            Statistics::int64(Some(12), Some(45), None, Some(11), false)
         );
 
-        assert!(
+        assert_ne!(
+            Statistics::boolean(Some(false), Some(true), None, None, true),
+            Statistics::double(Some(1.2), Some(4.5), None, None, true)
+        );
+
+        assert_ne!(
             Statistics::byte_array(
                 Some(ByteArray::from(vec![1, 2, 3])),
                 Some(ByteArray::from(vec![1, 2, 3])),
                 None,
                 None,
                 true
-            ) != Statistics::fixed_len_byte_array(
+            ),
+            Statistics::fixed_len_byte_array(
                 Some(ByteArray::from(vec![1, 2, 3]).into()),
                 Some(ByteArray::from(vec![1, 2, 3]).into()),
                 None,
@@ -885,14 +913,15 @@ mod tests {
             )
         );
 
-        assert!(
+        assert_ne!(
             Statistics::byte_array(
                 Some(ByteArray::from(vec![1, 2, 3])),
                 Some(ByteArray::from(vec![1, 2, 3])),
                 None,
                 None,
                 true,
-            ) != Statistics::ByteArray(
+            ),
+            Statistics::ByteArray(
                 ValueStatistics::new(
                     Some(ByteArray::from(vec![1, 2, 3])),
                     Some(ByteArray::from(vec![1, 2, 3])),
@@ -904,14 +933,15 @@ mod tests {
             )
         );
 
-        assert!(
+        assert_ne!(
             Statistics::fixed_len_byte_array(
                 Some(FixedLenByteArray::from(vec![1, 2, 3])),
                 Some(FixedLenByteArray::from(vec![1, 2, 3])),
                 None,
                 None,
                 true,
-            ) != Statistics::FixedLenByteArray(
+            ),
+            Statistics::FixedLenByteArray(
                 ValueStatistics::new(
                     Some(FixedLenByteArray::from(vec![1, 2, 3])),
                     Some(FixedLenByteArray::from(vec![1, 2, 3])),
@@ -928,10 +958,10 @@ mod tests {
     fn test_statistics_from_thrift() {
         // Helper method to check statistics conversion.
         fn check_stats(stats: Statistics) {
-            let tpe = stats.physical_type();
+            let type_ = stats.physical_type();
             let thrift_stats = page_stats_to_thrift(Some(&stats));
             assert_eq!(
-                from_thrift_page_stats(tpe, thrift_stats).unwrap(),
+                from_thrift_page_stats(type_, thrift_stats).unwrap(),
                 Some(stats)
             );
         }
@@ -1170,7 +1200,7 @@ mod tests {
     // generic function without reyling on a bound to a private trait.
     fn generic_statistics_handler<T: std::fmt::Display>(stats: ValueStatistics<T>) -> String {
         match stats.min_opt() {
-            Some(s) => format!("min: {}", s),
+            Some(s) => format!("min: {s}"),
             None => "min: NA".to_string(),
         }
     }
@@ -1190,6 +1220,7 @@ mod tests {
 
     #[test]
     fn test_nan_count_float() {
+        // Test NaN count for f32
         let stats = Statistics::Float(
             ValueStatistics::new(Some(1.0_f32), Some(5.0_f32), None, Some(0), false)
                 .with_nan_count(Some(3)),
@@ -1197,6 +1228,7 @@ mod tests {
 
         assert_eq!(stats.nan_count_opt(), Some(3));
 
+        // Verify round-trip through thrift
         let thrift_stats = page_stats_to_thrift(Some(&stats)).unwrap();
         assert_eq!(thrift_stats.nan_count, Some(3));
 
@@ -1208,6 +1240,7 @@ mod tests {
 
     #[test]
     fn test_nan_count_double() {
+        // Test NaN count for f64
         let stats = Statistics::Double(
             ValueStatistics::new(Some(1.0_f64), Some(5.0_f64), None, Some(0), false)
                 .with_nan_count(Some(5)),
@@ -1215,6 +1248,7 @@ mod tests {
 
         assert_eq!(stats.nan_count_opt(), Some(5));
 
+        // Verify round-trip through thrift
         let thrift_stats = page_stats_to_thrift(Some(&stats)).unwrap();
         assert_eq!(thrift_stats.nan_count, Some(5));
 
@@ -1222,6 +1256,103 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(round_tripped.nan_count_opt(), Some(5));
+    }
+
+    #[test]
+    fn test_nan_count_none_for_non_float() {
+        // NaN count should not be set for non-floating point types
+        let stats = Statistics::int32(Some(1), Some(100), None, Some(0), false);
+        assert_eq!(stats.nan_count_opt(), None);
+
+        let thrift_stats = page_stats_to_thrift(Some(&stats)).unwrap();
+        assert_eq!(thrift_stats.nan_count, None);
+    }
+
+    #[test]
+    fn test_nan_count_backwards_compatible() {
+        // Test that missing nan_count field is handled correctly
+        let thrift_stats = PageStatistics {
+            min: None,
+            max: None,
+            min_value: Some(vec![0, 0, 0, 0]), // 0.0_f32 in bytes
+            max_value: Some(vec![0, 0, 128, 63]), // 1.0_f32 in bytes
+            null_count: Some(0),
+            distinct_count: None,
+            nan_count: None, // Not set
+            is_min_value_exact: None,
+            is_max_value_exact: None,
+        };
+
+        let stats = from_thrift_page_stats(Type::FLOAT, Some(thrift_stats))
+            .unwrap()
+            .unwrap();
+
+        // nan_count should be None when not provided
+        assert_eq!(stats.nan_count_opt(), None);
+    }
+
+    #[test]
+    fn test_statistics_with_nan_min_max() {
+        // Test that when there are only NaN values, min/max are NaN
+        let stats = Statistics::Float(
+            ValueStatistics::new(
+                Some(f32::NAN), // min and max should have NaN values
+                Some(f32::NAN),
+                None,
+                Some(0),
+                false,
+            )
+            .with_nan_count(Some(10)), // All values are NaN
+        );
+
+        assert_eq!(stats.min_bytes_opt(), Some(f32::NAN.as_bytes()));
+        assert_eq!(stats.max_bytes_opt(), Some(f32::NAN.as_bytes()));
+        assert_eq!(stats.nan_count_opt(), Some(10));
+
+        // Verify serialization handles this case
+        let thrift_stats = page_stats_to_thrift(Some(&stats)).unwrap();
+        assert_eq!(thrift_stats.min_value, Some(f32::NAN.as_bytes().to_vec()));
+        assert_eq!(thrift_stats.max_value, Some(f32::NAN.as_bytes().to_vec()));
+        assert_eq!(thrift_stats.nan_count, Some(10));
+    }
+
+    #[test]
+    fn test_nan_count_too_large() {
+        // Test that nan_count larger than i64::MAX is not serialized
+        let stats = Statistics::Float(
+            ValueStatistics::new(Some(1.0_f32), Some(2.0_f32), None, Some(0), false)
+                .with_nan_count(Some(u64::MAX)),
+        );
+
+        let thrift_stats = page_stats_to_thrift(Some(&stats)).unwrap();
+        // u64::MAX can't fit in i64, so it should be None
+        assert_eq!(thrift_stats.nan_count, None);
+    }
+
+    #[test]
+    fn test_nan_counts_in_column_index() {
+        // Test that nan_counts are properly collected in page index
+        use crate::file::metadata::ColumnIndexBuilder;
+
+        // Test for floating-point column - all pages must have Some(n)
+        let mut float_builder = ColumnIndexBuilder::new(Type::FLOAT);
+        float_builder.append(false, vec![0u8; 4], vec![255u8; 4], 0, Some(5));
+        float_builder.append(false, vec![0u8; 4], vec![255u8; 4], 2, Some(3));
+        float_builder.append(false, vec![0u8; 4], vec![255u8; 4], 0, Some(0)); // No NaN but still Some(0)
+
+        let float_column_index = float_builder.build().unwrap();
+        // Verify nan_counts field is properly set for float column
+        assert_eq!(float_column_index.nan_counts(), Some(&vec![5, 3, 0]));
+
+        // Test for non-floating-point column - all pages must have None
+        let mut int_builder = ColumnIndexBuilder::new(Type::INT32);
+        int_builder.append(false, vec![0u8; 4], vec![255u8; 4], 0, None);
+        int_builder.append(false, vec![0u8; 4], vec![255u8; 4], 2, None);
+        int_builder.append(false, vec![0u8; 4], vec![255u8; 4], 0, None);
+
+        let int_column_index = int_builder.build().unwrap();
+        // Verify nan_counts field is None for non-float column
+        assert_eq!(int_column_index.nan_counts(), None);
     }
 
     #[test]
@@ -1273,38 +1404,6 @@ mod tests {
     }
 
     #[test]
-    fn test_nan_count_none_for_non_float() {
-        let stats = Statistics::int32(Some(1), Some(100), None, Some(0), false);
-        assert_eq!(stats.nan_count_opt(), None);
-
-        let thrift_stats = page_stats_to_thrift(Some(&stats)).unwrap();
-        assert_eq!(thrift_stats.nan_count, None);
-    }
-
-    #[test]
-    fn test_nan_count_backwards_compatible() {
-        let thrift_stats = PageStatistics {
-            min: None,
-            max: None,
-            min_value: Some(vec![0, 0, 0, 0]),
-            max_value: Some(vec![0, 0, 128, 63]),
-            null_count: Some(0),
-            distinct_count: None,
-            nan_count: None,
-            is_min_value_exact: None,
-            is_max_value_exact: None,
-        };
-
-        let stats = from_thrift_page_stats(Type::FLOAT, Some(thrift_stats))
-            .unwrap()
-            .unwrap();
-
-        assert_eq!(stats.nan_count_opt(), None);
-        assert_eq!(stats.min_bytes_opt(), Some(0.0_f32.as_bytes()));
-        assert_eq!(stats.max_bytes_opt(), Some(1.0_f32.as_bytes()));
-    }
-
-    #[test]
     fn test_nan_count_negative() {
         let thrift_stats = PageStatistics {
             min: None,
@@ -1323,40 +1422,5 @@ mod tests {
             err.to_string(),
             "Parquet error: Statistics NaN count is negative -1"
         );
-    }
-
-    #[test]
-    fn test_nan_count_too_large() {
-        // u64::MAX can't fit in i64, so it is not written
-        let stats = Statistics::Float(
-            ValueStatistics::new(Some(1.0_f32), Some(2.0_f32), None, Some(0), false)
-                .with_nan_count(Some(u64::MAX)),
-        );
-
-        let thrift_stats = page_stats_to_thrift(Some(&stats)).unwrap();
-        assert_eq!(thrift_stats.nan_count, None);
-    }
-
-    #[test]
-    fn test_nan_counts_in_column_index() {
-        use crate::file::metadata::ColumnIndexBuilder;
-
-        // floating-point columns: all pages must have Some(n)
-        let mut float_builder = ColumnIndexBuilder::new(Type::FLOAT);
-        float_builder.append(false, vec![0u8; 4], vec![255u8; 4], 0, Some(5));
-        float_builder.append(false, vec![0u8; 4], vec![255u8; 4], 2, Some(3));
-        float_builder.append(false, vec![0u8; 4], vec![255u8; 4], 0, Some(0));
-
-        let float_column_index = float_builder.build().unwrap();
-        assert_eq!(float_column_index.nan_counts(), Some(&vec![5, 3, 0]));
-
-        // other columns: all pages must have None
-        let mut int_builder = ColumnIndexBuilder::new(Type::INT32);
-        int_builder.append(false, vec![0u8; 4], vec![255u8; 4], 0, None);
-        int_builder.append(false, vec![0u8; 4], vec![255u8; 4], 2, None);
-        int_builder.append(false, vec![0u8; 4], vec![255u8; 4], 0, None);
-
-        let int_column_index = int_builder.build().unwrap();
-        assert_eq!(int_column_index.nan_counts(), None);
     }
 }

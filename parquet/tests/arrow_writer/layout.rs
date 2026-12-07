@@ -82,35 +82,31 @@ fn do_test(test: LayoutTest) {
 
 fn assert_layout(file_reader: &Bytes, meta: &ParquetMetaData, layout: &Layout) {
     assert_eq!(meta.row_groups().len(), layout.row_groups.len());
-    let iter = meta
-        .row_groups()
-        .iter()
-        .zip(&layout.row_groups)
-        .zip(meta.offset_index().unwrap());
 
-    for ((row_group, row_group_layout), offset_index) in iter {
+    for rg_idx in 0..meta.num_row_groups() {
+        let row_group = meta.row_group(rg_idx);
+        let row_group_layout = &layout.row_groups[rg_idx];
+        let rg_page_index = meta.page_index_for_row_group(rg_idx);
+
         // Check against offset index
-        assert_eq!(offset_index.len(), row_group_layout.columns.len());
-
-        for (column_index, column_layout) in offset_index.iter().zip(&row_group_layout.columns) {
+        for (col_idx, column_layout) in row_group_layout.columns.iter().enumerate() {
+            let page_locations = rg_page_index
+                .page_locations(col_idx)
+                .expect("page locations missing");
             assert_eq!(
-                column_index.page_locations.len(),
+                page_locations.len(),
                 column_layout.pages.len(),
                 "index page count mismatch"
             );
-            for (idx, (page, page_layout)) in column_index
-                .page_locations
-                .iter()
-                .zip(&column_layout.pages)
-                .enumerate()
+            for (idx, (page, page_layout)) in
+                page_locations.iter().zip(&column_layout.pages).enumerate()
             {
                 assert_eq!(
                     page.compressed_page_size as usize,
                     page_layout.compressed_size + page_layout.page_header_size,
                     "index page {idx} size mismatch"
                 );
-                let next_first_row_index = column_index
-                    .page_locations
+                let next_first_row_index = page_locations
                     .get(idx + 1)
                     .map(|x| x.first_row_index)
                     .unwrap_or_else(|| row_group.num_rows());
@@ -175,6 +171,7 @@ fn assert_layout(file_reader: &Bytes, meta: &ParquetMetaData, layout: &Layout) {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)] // Takes too long
 fn test_primitive() {
     let array = Arc::new(Int32Array::from_iter_values(0..2000)) as _;
     let batch = RecordBatch::try_from_iter([("col", array)]).unwrap();
@@ -352,6 +349,7 @@ fn test_primitive() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)] // Takes too long
 fn test_string() {
     let array = Arc::new(StringArray::from_iter_values(
         (0..2000).map(|x| format!("{x:04}")),
@@ -597,9 +595,9 @@ fn test_per_column_data_page_size_limit() {
     assert_eq!(row_group.columns().len(), 2);
 
     // Get page counts from offset index
-    let offset_index = metadata.offset_index().unwrap();
-    let col_a_page_count = offset_index[0][0].page_locations.len();
-    let col_b_page_count = offset_index[0][1].page_locations.len();
+    let page_index = metadata.page_index().unwrap();
+    let col_a_page_count = page_index.offset_index(0, 0).unwrap().page_locations.len();
+    let col_b_page_count = page_index.offset_index(0, 1).unwrap().page_locations.len();
 
     // col_a should have many more pages than col_b due to smaller page size limit
     // col_a: 500 byte limit for 8000 bytes of data -> 16 pages
@@ -609,6 +607,7 @@ fn test_per_column_data_page_size_limit() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)] // Takes too long
 fn test_fixed_size_binary() {
     // FixedSizeBinary values larger than the data page byte limit.
     let value_size = 1024usize;

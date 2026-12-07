@@ -20,12 +20,12 @@ use crate::DecodeResult;
 use crate::encryption::decrypt::FileDecryptionProperties;
 use crate::errors::{ParquetError, Result};
 use crate::file::FOOTER_SIZE;
-use crate::file::metadata::parser::{MetadataParser, parse_column_index, parse_offset_index};
+use crate::file::metadata::page_index::PageIndex;
+use crate::file::metadata::parser::{MetadataParser, parse_page_index};
 use crate::file::metadata::{
     ColumnChunkMask, ColumnChunkMetaData, FooterTail, PageIndexPolicy, ParquetMetaData,
     ParquetMetaDataOptions,
 };
-use crate::file::page_index::index_reader::acc_range;
 use crate::file::reader::ChunkReader;
 use bytes::Bytes;
 use std::ops::Range;
@@ -53,7 +53,7 @@ use std::sync::Arc;
 ///
 #[cfg_attr(
     feature = "arrow",
-    doc = r##"
+    doc = r#"
 ```rust
 # use std::ops::Range;
 # use bytes::Bytes;
@@ -101,7 +101,7 @@ loop {
 }
 # }
 ```
-"##
+"#
 )]
 ///
 /// # Example with "prefetching"
@@ -125,7 +125,7 @@ loop {
 /// for other reasons.
 #[cfg_attr(
     feature = "arrow",
-    doc = r##"
+    doc = r#"
 ```rust
 # use std::ops::Range;
 # use bytes::Bytes;
@@ -163,7 +163,7 @@ decoder.push_ranges(vec![0..file_len], vec![prefetched_bytes]).unwrap();
     }
 # }
 ```
-"##
+"#
 )]
 ///
 /// # Example using [`AsyncRead`]
@@ -175,7 +175,7 @@ decoder.push_ranges(vec![0..file_len], vec![prefetched_bytes]).unwrap();
 /// decoder.
 #[cfg_attr(
     feature = "arrow",
-    doc = r##"
+    doc = r#"
 ```rust
 # use std::ops::Range;
 # use bytes::Bytes;
@@ -218,7 +218,7 @@ async fn decode_metadata(
   }
 }
 ```
-"##
+"#
 )]
 /// [`AsyncRead`]: tokio::io::AsyncRead
 #[derive(Debug)]
@@ -229,9 +229,9 @@ pub struct ParquetMetaDataPushDecoder {
     column_index_policy: PageIndexPolicy,
     /// policy for loading OffsetIndex (part of the PageIndex)
     offset_index_policy: PageIndexPolicy,
-    /// the column chunks whose ColumnIndex is loaded
+    /// which rows and columns of the column index should be read
     column_index_mask: ColumnChunkMask,
-    /// the column chunks whose OffsetIndex is loaded
+    /// which rows and columns of the offset index should be read
     offset_index_mask: ColumnChunkMask,
     /// Underlying buffers
     buffers: crate::util::push_buffers::PushBuffers,
@@ -251,7 +251,7 @@ impl ParquetMetaDataPushDecoder {
             return Err(ParquetError::General(format!(
                 "Parquet files are at least 8 bytes long, but file length is {file_len}"
             )));
-        };
+        }
 
         Ok(Self {
             state: DecodeState::ReadingFooter,
@@ -275,6 +275,17 @@ impl ParquetMetaDataPushDecoder {
     ///
     /// This can be used to parse and populate the page index structures
     /// after the metadata has already been decoded.
+    ///
+    /// The page indexes can then be decoded in one of two ways:
+    ///
+    /// * [`Self::try_decode`] attaches the decoded page indexes to the returned
+    ///   metadata, replacing (or clearing) any existing page indexes
+    ///   See [`ParquetMetaDataReader::read_page_indexes`] for details.
+    /// * [`Self::try_decode_page_index`] returns the decoded page indexes
+    ///   separately and leaves any page indexes already attached to `metadata`
+    ///   unchanged.
+    ///
+    /// [`ParquetMetaDataReader::read_page_indexes`]: [`crate::file::metadata::ParquetMetaDataReader::read_page_indexes`]
     pub fn try_new_with_metadata(file_len: u64, metadata: ParquetMetaData) -> Result<Self> {
         let mut new_self = Self::try_new(file_len)?;
         new_self.state = DecodeState::ReadingPageIndex(Box::new(metadata));
@@ -309,24 +320,22 @@ impl ParquetMetaDataPushDecoder {
         self
     }
 
-    /// Select the row groups and leaf columns whose ColumnIndex is read, when the
-    /// ColumnIndex policy is not [`PageIndexPolicy::Skip`]; all by default.
-    ///
-    /// The decoder then asks for the selected byte ranges alone. The column indexes of the
-    /// column chunks it leaves out are [`ColumnIndexMetaData::NONE`].
-    ///
-    /// [`ColumnIndexMetaData::NONE`]: crate::file::page_index::column_index::ColumnIndexMetaData::NONE
+    // TODO: deprecate the following as part of https://github.com/apache/arrow-rs/issues/11395
+
+    /// Select the row groups and columns for which both page index structures are read.
+    pub fn with_page_index_mask(mut self, mask: ColumnChunkMask) -> Self {
+        self.column_index_mask = mask.clone();
+        self.offset_index_mask = mask;
+        self
+    }
+
+    /// Select the row groups and columns for which column indexes are read.
     pub fn with_column_index_mask(mut self, mask: ColumnChunkMask) -> Self {
         self.column_index_mask = mask;
         self
     }
 
-    /// Select the row groups and leaf columns whose OffsetIndex is read, when the
-    /// OffsetIndex policy is not [`PageIndexPolicy::Skip`]; all by default.
-    ///
-    /// The decoder then asks for the selected byte ranges alone. The offset indexes of the
-    /// column chunks it leaves out have no page locations, which the Arrow readers take as no
-    /// offset index for the column chunk.
+    /// Select the row groups and columns for which offset indexes are read.
     pub fn with_offset_index_mask(mut self, mask: ColumnChunkMask) -> Self {
         self.offset_index_mask = mask;
         self
@@ -375,7 +384,7 @@ impl ParquetMetaDataPushDecoder {
                 "ParquetMetaDataPushDecoder: cannot push data after decoding is finished"
             ));
         }
-        self.buffers.push_ranges(ranges, buffers);
+        self.buffers.push_ranges(ranges, buffers)?;
         Ok(())
     }
 
@@ -386,7 +395,7 @@ impl ParquetMetaDataPushDecoder {
                 "ParquetMetaDataPushDecoder: cannot push data after decoding is finished"
             ));
         }
-        self.buffers.push_range(range, buffer);
+        self.buffers.push_range(range, buffer)?;
         Ok(())
     }
 
@@ -415,12 +424,17 @@ impl ParquetMetaDataPushDecoder {
                     let footer_tail = FooterTail::try_from(footer_bytes.as_ref())?;
 
                     self.state = DecodeState::ReadingMetadata(footer_tail);
-                    continue;
                 }
 
                 DecodeState::ReadingMetadata(footer_tail) => {
                     let metadata_len: u64 = footer_tail.metadata_length() as u64;
-                    let metadata_start = file_len - footer_len - metadata_len;
+                    // A corrupt footer can claim more metadata than the file holds
+                    let needed = footer_len + metadata_len;
+                    let Some(metadata_start) = file_len.checked_sub(needed) else {
+                        return Err(eof_err!(
+                            "Parquet file too small. Size is {file_len} but need {needed}"
+                        ));
+                    };
                     let metadata_end = metadata_start + metadata_len;
                     let metadata_range = metadata_start..metadata_end;
 
@@ -436,59 +450,25 @@ impl ParquetMetaDataPushDecoder {
                     // Note: ReadingPageIndex first checks if page indexes are needed
                     // and is a no-op if not
                     self.state = DecodeState::ReadingPageIndex(Box::new(metadata));
-                    continue;
                 }
 
-                DecodeState::ReadingPageIndex(mut metadata) => {
-                    // First determine if any page indexes are needed based on
-                    // the specified policies and masks
-                    let masks = [&self.column_index_mask, &self.offset_index_mask];
-                    let ranges = match masks.iter().all(|mask| mask.is_all()) {
-                        true => range_for_page_index(
-                            &metadata,
-                            self.column_index_policy,
-                            self.offset_index_policy,
-                        )
-                        .into_iter()
-                        .collect(),
-                        false => ranges_for_page_index(
-                            &metadata,
-                            self.column_index_policy,
-                            self.offset_index_policy,
-                            &self.column_index_mask,
-                            &self.offset_index_mask,
-                        ),
-                    };
-
-                    if ranges.is_empty() {
-                        self.state = DecodeState::Finished;
-                        return Ok(DecodeResult::Data(*metadata));
+                DecodeState::ReadingPageIndex(metadata) => {
+                    match self.try_decode_page_index_for_metadata(metadata)? {
+                        DecodeResult::NeedsData(ranges) => {
+                            return Ok(DecodeResult::NeedsData(ranges));
+                        }
+                        DecodeResult::Data((mut metadata, page_index)) => {
+                            // Install the newly decoded indexes, or clear any existing indexes if
+                            // none were requested or present in the file.
+                            if let Some(page_index) = page_index {
+                                metadata.set_page_index(Some(Arc::new(page_index)));
+                            } else {
+                                metadata.set_page_index(None);
+                            }
+                            return Ok(DecodeResult::Data(*metadata));
+                        }
+                        DecodeResult::Finished => return Ok(DecodeResult::Finished),
                     }
-
-                    let missing: Vec<_> = (ranges.iter())
-                        .filter(|range| !self.buffers.has_range(range))
-                        .cloned()
-                        .collect();
-                    if !missing.is_empty() {
-                        self.state = DecodeState::ReadingPageIndex(metadata);
-                        return Ok(DecodeResult::NeedsData(missing));
-                    }
-
-                    let index_bytes = |range: Range<u64>| self.get_bytes(&range);
-                    parse_column_index(
-                        &mut metadata,
-                        self.column_index_policy,
-                        &self.column_index_mask,
-                        index_bytes,
-                    )?;
-                    parse_offset_index(
-                        &mut metadata,
-                        self.offset_index_policy,
-                        &self.offset_index_mask,
-                        index_bytes,
-                    )?;
-                    self.state = DecodeState::Finished;
-                    return Ok(DecodeResult::Data(*metadata));
                 }
 
                 DecodeState::Finished => return Ok(DecodeResult::Finished),
@@ -499,6 +479,129 @@ impl ParquetMetaDataPushDecoder {
                 }
             }
         }
+    }
+
+    /// Try to decode the page indexes from the pushed data, returning the stored
+    /// [`ParquetMetaData`] together with the decoded [`PageIndex`].
+    ///
+    /// This method can only be called once the footer metadata is known: either
+    /// after [`Self::try_new_with_metadata`], or after [`Self::try_decode`] has
+    /// decoded the footer metadata and requested page index data. Calling it
+    /// earlier returns an error and leaves the decoder unchanged.
+    ///
+    /// This method is useful when you want to:
+    /// 1. First decode the footer metadata without reading the page indexes
+    ///    (using [`PageIndexPolicy::Skip`])
+    /// 2. Later selectively decode a subset of the page indexes using
+    ///    [`Self::with_column_index_mask`] or [`Self::with_offset_index_mask`]
+    ///
+    /// When the data can be accessed through a [`ChunkReader`], prefer
+    /// [`ParquetMetaDataReader::read_page_index_and_finish`] (or
+    /// [`ParquetMetaDataReader::load_page_index_and_finish`] for asynchronous
+    /// I/O), which handles the decoder state machine and I/O requests. See the
+    /// [`read_page_index_and_finish` example][`ParquetMetaDataReader::read_page_index_and_finish`]
+    /// for the complete two-stage workflow.
+    ///
+    /// # Returns
+    ///
+    /// * `Ok(DecodeResult::Data((metadata, Some(page_index))))` - Successfully decoded the
+    ///   requested page indexes based on the configured policies and masks. The newly decoded page
+    ///   index is returned separately; any page index already attached to `metadata` is unchanged.
+    /// * `Ok(DecodeResult::Data((metadata, None)))` - No page indexes were requested or found
+    ///   according to the configured policies and masks. The stored metadata is still returned.
+    /// * `Ok(DecodeResult::NeedsData(ranges))` - More data is needed to decode
+    ///   the page indexes. Push the requested ranges and call this method again.
+    /// * `Ok(DecodeResult::Finished)` - The decoder has finished and no more
+    ///   data can be decoded
+    /// * `Err(_)` - An error occurred during decoding
+    ///
+    /// [`ParquetMetaDataReader::read_page_index_and_finish`]: crate::file::metadata::ParquetMetaDataReader::read_page_index_and_finish
+    /// [`ParquetMetaDataReader::load_page_index_and_finish`]: crate::file::metadata::ParquetMetaDataReader::load_page_index_and_finish
+    pub fn try_decode_page_index(
+        &mut self,
+    ) -> Result<DecodeResult<(ParquetMetaData, Option<PageIndex>)>> {
+        match std::mem::replace(&mut self.state, DecodeState::Intermediate) {
+            DecodeState::ReadingPageIndex(metadata) => {
+                Ok(match self.try_decode_page_index_for_metadata(metadata)? {
+                    DecodeResult::NeedsData(ranges) => DecodeResult::NeedsData(ranges),
+                    DecodeResult::Data((metadata, page_index)) => {
+                        DecodeResult::Data((*metadata, page_index))
+                    }
+                    DecodeResult::Finished => DecodeResult::Finished,
+                })
+            }
+            DecodeState::Finished => {
+                self.state = DecodeState::Finished;
+                Ok(DecodeResult::Finished)
+            }
+            other => {
+                // Restore the original state so the decoder remains usable
+                self.state = other;
+                Err(general_err!(
+                    "ParquetMetaDataPushDecoder: try_decode_page_index requires a decoder created with try_new_with_metadata"
+                ))
+            }
+        }
+    }
+
+    fn try_decode_page_index_for_metadata(
+        &mut self,
+        metadata: Box<ParquetMetaData>,
+    ) -> Result<DecodeResult<(Box<ParquetMetaData>, Option<PageIndex>)>> {
+        // With masks, only the selected indexes are asked for, rather than a range that
+        // covers them and every index between them.
+        let ranges = if self.column_index_mask.is_all() && self.offset_index_mask.is_all() {
+            range_for_page_index(
+                &metadata,
+                self.column_index_policy,
+                self.offset_index_policy,
+                &self.column_index_mask,
+                &self.offset_index_mask,
+            )
+            .into_iter()
+            .collect()
+        } else {
+            ranges_for_page_index(
+                &metadata,
+                self.column_index_policy,
+                self.offset_index_policy,
+                &self.column_index_mask,
+                &self.offset_index_mask,
+            )
+        };
+
+        if ranges.is_empty() {
+            self.state = DecodeState::Finished;
+            return Ok(DecodeResult::Data((metadata, None)));
+        }
+
+        let missing: Vec<_> = (ranges.iter())
+            .filter(|range| !self.buffers.has_range(range))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            self.state = DecodeState::ReadingPageIndex(metadata);
+            return Ok(DecodeResult::NeedsData(missing));
+        }
+
+        let index_bytes = |range: Range<u64>| self.get_bytes(&range);
+        let page_index = match parse_page_index(
+            &metadata,
+            self.column_index_policy,
+            self.offset_index_policy,
+            &self.column_index_mask,
+            &self.offset_index_mask,
+            index_bytes,
+        ) {
+            Ok(page_index) => page_index,
+            Err(error) => {
+                self.state = DecodeState::ReadingPageIndex(metadata);
+                return Err(error);
+            }
+        };
+
+        self.state = DecodeState::Finished;
+        Ok(DecodeResult::Data((metadata, page_index)))
     }
 
     /// Returns the bytes for the given range from the internal buffer
@@ -515,7 +618,7 @@ impl ParquetMetaDataPushDecoder {
 }
 
 /// returns a DecodeResults that describes needing the given range
-fn needs_range(range: Range<u64>) -> DecodeResult<ParquetMetaData> {
+fn needs_range<T: std::fmt::Debug>(range: Range<u64>) -> DecodeResult<T> {
     DecodeResult::NeedsData(vec![range])
 }
 
@@ -536,27 +639,45 @@ enum DecodeState {
 }
 
 /// Returns the byte range needed to read the offset/page indexes, based on the
-/// specified policies
+/// specified policies and masks
 ///
 /// Returns None if no page indexes are needed
-pub fn range_for_page_index(
+pub(crate) fn range_for_page_index(
     metadata: &ParquetMetaData,
     column_index_policy: PageIndexPolicy,
     offset_index_policy: PageIndexPolicy,
+    column_index_mask: &ColumnChunkMask,
+    offset_index_mask: &ColumnChunkMask,
 ) -> Option<Range<u64>> {
-    let mut range = None;
-    for c in metadata.row_groups().iter().flat_map(|r| r.columns()) {
-        if column_index_policy != PageIndexPolicy::Skip {
-            range = acc_range(range, c.column_index_range());
+    let mut range: Option<Range<u64>> = None;
+    for (policy, mask, column_index) in [
+        (column_index_policy, column_index_mask, true),
+        (offset_index_policy, offset_index_mask, false),
+    ] {
+        if policy == PageIndexPolicy::Skip {
+            continue;
         }
-        if offset_index_policy != PageIndexPolicy::Skip {
-            range = acc_range(range, c.offset_index_range());
+        for row_group in mask.row_group_indices(metadata.num_row_groups()) {
+            for column in mask.column_indices(metadata.row_group(row_group).num_columns()) {
+                let column = metadata.row_group(row_group).column(column);
+                let index = if column_index {
+                    column.column_index_range()
+                } else {
+                    column.offset_index_range()
+                };
+                if let Some(index) = index {
+                    range = Some(match range {
+                        Some(range) => range.start.min(index.start)..range.end.max(index.end),
+                        None => index,
+                    });
+                }
+            }
         }
     }
     range
 }
 
-/// Returns the byte ranges of the offset/page indexes that the policies and masks select,
+/// Returns the byte ranges of the column and offset indexes that the policies and masks select,
 /// sorted, with ranges that touch or overlap merged.
 fn ranges_for_page_index(
     metadata: &ParquetMetaData,
@@ -607,7 +728,7 @@ fn ranges_for_page_index(
 mod tests {
     use super::*;
     use crate::arrow::ArrowWriter;
-    use crate::file::page_index::column_index::ColumnIndexMetaData;
+    use crate::file::metadata::page_index::PageIndexProvider;
     use crate::file::properties::WriterProperties;
     use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringViewArray};
     use bytes::Bytes;
@@ -629,8 +750,199 @@ mod tests {
         assert_eq!(metadata.num_row_groups(), 2);
         assert_eq!(metadata.row_group(0).num_rows(), 200);
         assert_eq!(metadata.row_group(1).num_rows(), 200);
-        assert!(metadata.column_index().is_some());
-        assert!(metadata.offset_index().is_some());
+        assert!(metadata.page_index().is_some_and(|idx| idx.is_complete()));
+    }
+
+    /// A footer whose metadata length exceeds the file length is an error, not a panic
+    #[test]
+    fn test_metadata_decoder_metadata_length_exceeds_file() {
+        // 4 bytes of data, then a footer claiming 1000 bytes of metadata
+        let mut file = vec![0u8; 4];
+        file.extend_from_slice(&1000u32.to_le_bytes());
+        file.extend_from_slice(b"PAR1");
+        let file_len = file.len() as u64;
+
+        let mut decoder = ParquetMetaDataPushDecoder::try_new(file_len).unwrap();
+        decoder.push_range(0..file_len, Bytes::from(file)).unwrap();
+        let err = decoder.try_decode().unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "EOF: Parquet file too small. Size is 12 but need 1008"
+        );
+    }
+
+    #[test]
+    fn test_range_for_page_index_respects_column_mask() {
+        let mut decoder = ParquetMetaDataPushDecoder::try_new(test_file_len()).unwrap();
+        push_ranges_to_metadata_decoder(&mut decoder, vec![test_file_range()]);
+        let metadata = expect_data(decoder.try_decode());
+
+        let all = range_for_page_index(
+            &metadata,
+            PageIndexPolicy::Required,
+            PageIndexPolicy::Skip,
+            &ColumnChunkMask::all(),
+            &ColumnChunkMask::all(),
+        )
+        .unwrap();
+        let masked = range_for_page_index(
+            &metadata,
+            PageIndexPolicy::Required,
+            PageIndexPolicy::Skip,
+            &ColumnChunkMask::columns([0]),
+            &ColumnChunkMask::all(),
+        )
+        .unwrap();
+
+        assert!(all.start <= masked.start && masked.end <= all.end);
+        assert!(masked.end - masked.start < all.end - all.start);
+    }
+
+    #[test]
+    fn test_decode_page_index_after_metadata() {
+        let metadata = test_metadata_without_page_index();
+        assert!(metadata.page_index().is_none());
+
+        let mut decoder =
+            ParquetMetaDataPushDecoder::try_new_with_metadata(test_file_len(), metadata)
+                .unwrap()
+                .with_column_index_policy(PageIndexPolicy::Required)
+                .with_offset_index_policy(PageIndexPolicy::Required)
+                .with_column_index_mask(ColumnChunkMask::row_groups_and_columns([1], [0, 2]))
+                .with_offset_index_mask(ColumnChunkMask::row_groups_and_columns([0], [1]));
+
+        let ranges = expect_needs_data(decoder.try_decode_page_index());
+        // The selected indexes alone are asked for, not a range that covers them.
+        let footer = test_metadata_without_page_index();
+        let selected: u64 = [(1, 0), (1, 2)]
+            .into_iter()
+            .filter_map(|(row_group, column)| {
+                footer
+                    .row_group(row_group)
+                    .column(column)
+                    .column_index_range()
+            })
+            .chain(footer.row_group(0).column(1).offset_index_range())
+            .map(|range| range.end - range.start)
+            .sum();
+        let requested: u64 = ranges.iter().map(|range| range.end - range.start).sum();
+        assert_eq!(requested, selected);
+        push_ranges_to_metadata_decoder(&mut decoder, ranges);
+
+        let (metadata, page_index) = expect_data(decoder.try_decode_page_index());
+        assert!(metadata.page_index().is_none());
+        let page_index = page_index.unwrap();
+        expect_finished(decoder.try_decode_page_index());
+
+        for row_group_idx in 0..2 {
+            for column_idx in 0..3 {
+                assert_eq!(
+                    page_index.column_index(row_group_idx, column_idx).is_some(),
+                    row_group_idx == 1 && matches!(column_idx, 0 | 2)
+                );
+                assert_eq!(
+                    page_index.offset_index(row_group_idx, column_idx).is_some(),
+                    row_group_idx == 0 && column_idx == 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_page_index_decoder_no_indexes_requested() {
+        let metadata = test_metadata_without_page_index();
+        let mut decoder =
+            ParquetMetaDataPushDecoder::try_new_with_metadata(test_file_len(), metadata)
+                .unwrap()
+                .with_page_index_policy(PageIndexPolicy::Skip);
+
+        assert!(expect_data(decoder.try_decode_page_index()).1.is_none());
+        expect_finished(decoder.try_decode_page_index());
+
+        let metadata = test_metadata_without_page_index();
+        let mut decoder =
+            ParquetMetaDataPushDecoder::try_new_with_metadata(test_file_len(), metadata)
+                .unwrap()
+                .with_page_index_mask(ColumnChunkMask::none());
+
+        assert!(expect_data(decoder.try_decode_page_index()).1.is_none());
+        expect_finished(decoder.try_decode_page_index());
+    }
+
+    #[test]
+    fn test_page_index_decoder_requires_metadata() {
+        let mut decoder = ParquetMetaDataPushDecoder::try_new(test_file_len()).unwrap();
+        let err = decoder.try_decode_page_index().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("requires a decoder created with try_new_with_metadata"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_page_index_decoder_restores_state_after_decode_error() {
+        let metadata = test_metadata_without_page_index();
+        let mut decoder =
+            ParquetMetaDataPushDecoder::try_new_with_metadata(test_file_len(), metadata)
+                .unwrap()
+                .with_page_index_policy(PageIndexPolicy::Required);
+
+        let ranges = expect_needs_data(decoder.try_decode_page_index());
+        let invalid_data = ranges
+            .iter()
+            .map(|range| Bytes::from(vec![0; (range.end - range.start) as usize]))
+            .collect();
+        decoder.push_ranges(ranges.clone(), invalid_data).unwrap();
+        decoder.try_decode_page_index().unwrap_err();
+
+        decoder.clear_all_ranges();
+        push_ranges_to_metadata_decoder(&mut decoder, ranges);
+        let (metadata, page_index) = expect_data(decoder.try_decode_page_index());
+        assert!(metadata.page_index().is_none());
+        assert!(page_index.is_some_and(|index| index.is_complete()));
+    }
+
+    /// A failed call to `try_decode_page_index` must not leave the decoder in
+    /// an unusable state: decoding the metadata via `try_decode` should still
+    /// work afterwards, at every stage of the footer decoding state machine.
+    #[test]
+    fn test_decode_after_failed_page_index_decode() {
+        let file_len = test_file_len();
+        let mut decoder = ParquetMetaDataPushDecoder::try_new(file_len).unwrap();
+
+        // Before any data is pushed, the decoder is waiting for the footer
+        decoder.try_decode_page_index().unwrap_err();
+        let footer_ranges = expect_needs_data(decoder.try_decode());
+        assert_eq!(footer_ranges.len(), 1);
+        push_ranges_to_metadata_decoder(&mut decoder, footer_ranges);
+
+        // The footer is available but not yet decoded
+        decoder.try_decode_page_index().unwrap_err();
+        let metadata_ranges = expect_needs_data(decoder.try_decode());
+        assert_eq!(metadata_ranges.len(), 1);
+        push_ranges_to_metadata_decoder(&mut decoder, metadata_ranges);
+
+        // The metadata is available but not yet decoded
+        decoder.try_decode_page_index().unwrap_err();
+        let index_ranges = expect_needs_data(decoder.try_decode());
+        assert_eq!(index_ranges.len(), 1);
+
+        // The metadata is decoded and the decoder is waiting for page index
+        // data, so try_decode_page_index is now valid and asks for the same range
+        let index_ranges_again = expect_needs_data(decoder.try_decode_page_index());
+        assert_eq!(index_ranges, index_ranges_again);
+        push_ranges_to_metadata_decoder(&mut decoder, index_ranges);
+
+        // The regular decode path still works and attaches the page index
+        let metadata = expect_data(decoder.try_decode());
+        assert_eq!(metadata.num_row_groups(), 2);
+        assert!(metadata.page_index().is_some_and(|idx| idx.is_complete()));
+
+        // Once finished, both entry points keep reporting Finished
+        expect_finished(decoder.try_decode_page_index());
+        expect_finished(decoder.try_decode_page_index());
+        expect_finished(decoder.try_decode());
     }
 
     /// It is possible to feed some, but not all, of the footer into the metadata decoder
@@ -649,8 +961,7 @@ mod tests {
         assert_eq!(metadata.num_row_groups(), 2);
         assert_eq!(metadata.row_group(0).num_rows(), 200);
         assert_eq!(metadata.row_group(1).num_rows(), 200);
-        assert!(metadata.column_index().is_some());
-        assert!(metadata.offset_index().is_some());
+        assert!(metadata.page_index().is_some_and(|idx| idx.is_complete()));
     }
 
     /// It is possible to pre-fetch some, but not all, of the necessary data
@@ -677,8 +988,7 @@ mod tests {
         assert_eq!(metadata.num_row_groups(), 2);
         assert_eq!(metadata.row_group(0).num_rows(), 200);
         assert_eq!(metadata.row_group(1).num_rows(), 200);
-        assert!(metadata.column_index().is_some());
-        assert!(metadata.offset_index().is_some());
+        assert!(metadata.page_index().is_some_and(|idx| idx.is_complete()));
     }
 
     #[test]
@@ -715,6 +1025,8 @@ mod tests {
 
         // expect the second request to read the offset indexes
         let ranges = expect_needs_data(metadata_decoder.try_decode());
+        // since we're reading all indexes, there should be a single range needed
+        assert_eq!(ranges.len(), 1);
         push_ranges_to_metadata_decoder(&mut metadata_decoder, ranges);
 
         // expect the third request to read the actual data
@@ -724,8 +1036,7 @@ mod tests {
         assert_eq!(metadata.num_row_groups(), 2);
         assert_eq!(metadata.row_group(0).num_rows(), 200);
         assert_eq!(metadata.row_group(1).num_rows(), 200);
-        assert!(metadata.column_index().is_some());
-        assert!(metadata.offset_index().is_some());
+        assert!(metadata.page_index().is_some_and(|idx| idx.is_complete()));
     }
 
     /// Decode the metadata incrementally, but without reading the page indexes
@@ -752,17 +1063,7 @@ mod tests {
         assert_eq!(metadata.num_row_groups(), 2);
         assert_eq!(metadata.row_group(0).num_rows(), 200);
         assert_eq!(metadata.row_group(1).num_rows(), 200);
-        assert!(metadata.column_index().is_none()); // of course, we did not read the column index
-        assert!(metadata.offset_index().is_none()); // or the offset index
-    }
-
-    /// The footer metadata of the test file, without its page index.
-    fn test_file_footer() -> ParquetMetaData {
-        let mut decoder = ParquetMetaDataPushDecoder::try_new(test_file_len())
-            .unwrap()
-            .with_page_index_policy(PageIndexPolicy::Skip);
-        push_ranges_to_metadata_decoder(&mut decoder, vec![test_file_range()]);
-        expect_data(decoder.try_decode())
+        assert!(metadata.page_index().is_none()); // of course, we did not read the page index
     }
 
     /// The test file's metadata with its whole page index.
@@ -774,10 +1075,12 @@ mod tests {
 
     /// A decoder of the test file's page index from its footer, for the chunks `mask` selects.
     fn masked_decoder(mask: ColumnChunkMask) -> ParquetMetaDataPushDecoder {
-        ParquetMetaDataPushDecoder::try_new_with_metadata(test_file_len(), test_file_footer())
-            .unwrap()
-            .with_column_index_mask(mask.clone())
-            .with_offset_index_mask(mask)
+        ParquetMetaDataPushDecoder::try_new_with_metadata(
+            test_file_len(),
+            test_metadata_without_page_index(),
+        )
+        .unwrap()
+        .with_page_index_mask(mask)
     }
 
     /// A masked page index asks for the indexes of the selected column chunks alone, and decodes
@@ -785,8 +1088,7 @@ mod tests {
     #[test]
     fn test_masked_page_index_reads_and_decodes_selected_chunks() {
         let full = test_file_metadata();
-        let (column_index, offset_index) =
-            (full.column_index().unwrap(), full.offset_index().unwrap());
+        let full_index = full.page_index().unwrap();
         let mask = ColumnChunkMask::row_groups_and_columns([1], [0, 2]);
         let mut decoder = masked_decoder(mask.clone());
         let ranges = expect_needs_data(decoder.try_decode());
@@ -812,25 +1114,25 @@ mod tests {
 
         push_ranges_to_metadata_decoder(&mut decoder, ranges);
         let metadata = expect_data(decoder.try_decode());
+        let index = metadata.page_index().unwrap();
         for row_group in 0..2 {
             for column in 0..3 {
                 let loaded =
                     mask.includes_row_group(row_group, 2) && mask.includes_column(column, 3);
-                let (index, offsets) = (
-                    &metadata.column_index().unwrap()[row_group][column],
-                    &metadata.offset_index().unwrap()[row_group][column],
+                let (column_index, offset_index) = (
+                    index.column_index(row_group, column),
+                    index.offset_index(row_group, column),
                 );
                 if loaded {
-                    assert_eq!(index, &column_index[row_group][column]);
-                    assert_eq!(offsets, &offset_index[row_group][column]);
+                    assert_eq!(column_index, full_index.column_index(row_group, column));
+                    assert_eq!(offset_index, full_index.offset_index(row_group, column));
                 } else {
-                    assert_eq!(index, &ColumnIndexMetaData::NONE);
-                    assert!(offsets.page_locations().is_empty());
+                    assert!(column_index.is_none() && offset_index.is_none());
                 }
             }
         }
         // Clones share the column chunks of the footer.
-        let footer = Arc::new(test_file_footer());
+        let footer = Arc::new(test_metadata_without_page_index());
         let copy = footer.as_ref().clone();
         assert!(std::ptr::eq(footer.row_groups(), copy.row_groups()));
     }
@@ -841,19 +1143,16 @@ mod tests {
         let full = test_file_metadata();
         let mut decoder = masked_decoder(ColumnChunkMask::all());
         let ranges = expect_needs_data(decoder.try_decode());
-        let footer = test_file_footer();
         let whole = range_for_page_index(
-            &footer,
+            &test_metadata_without_page_index(),
             PageIndexPolicy::Optional,
             PageIndexPolicy::Optional,
+            &ColumnChunkMask::all(),
+            &ColumnChunkMask::all(),
         );
         assert_eq!(ranges, vec![whole.unwrap()]);
         push_ranges_to_metadata_decoder(&mut decoder, ranges);
         assert_eq!(expect_data(decoder.try_decode()), full);
-        // A mask that selects nothing reads nothing and loads no index.
-        let mut decoder = masked_decoder(ColumnChunkMask::none());
-        let metadata = expect_data(decoder.try_decode());
-        assert!(metadata.offset_index().is_none());
     }
 
     static TEST_BATCH: LazyLock<RecordBatch> = LazyLock::new(|| {
@@ -926,6 +1225,16 @@ mod tests {
         metadata_decoder.push_ranges(ranges, data).unwrap();
     }
 
+    fn test_metadata_without_page_index() -> ParquetMetaData {
+        let mut decoder = ParquetMetaDataPushDecoder::try_new(test_file_len())
+            .unwrap()
+            .with_page_index_policy(PageIndexPolicy::Skip);
+        push_ranges_to_metadata_decoder(&mut decoder, vec![test_file_range()]);
+        let metadata = expect_data(decoder.try_decode());
+        assert!(metadata.page_index().is_none());
+        metadata
+    }
+
     /// Expect that the [`DecodeResult`] is a [`DecodeResult::Data`] and return the corresponding element
     fn expect_data<T: Debug>(result: Result<DecodeResult<T>>) -> T {
         match result.expect("Expected Ok(DecodeResult::Data(T))") {
@@ -936,7 +1245,7 @@ mod tests {
 
     /// Expect that the [`DecodeResult`] is a [`DecodeResult::NeedsData`] and return the corresponding ranges
     fn expect_needs_data<T: Debug>(result: Result<DecodeResult<T>>) -> Vec<Range<u64>> {
-        match result.expect("Expected Ok(DecodeResult::NeedsData{ranges})") {
+        match result.expect("Expected Ok(DecodeResult::NeedsData(ranges))") {
             DecodeResult::NeedsData(ranges) => ranges,
             result => panic!("Expected DecodeResult::NeedsData, got {result:?}"),
         }

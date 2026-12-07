@@ -20,7 +20,12 @@
 //! These functions parse thrift-encoded metadata from a byte slice
 //! into the corresponding Rust structures
 
-use crate::errors::ParquetError;
+use std::ops::Range;
+
+use bytes::Bytes;
+
+use crate::errors::{ParquetError, Result};
+use crate::file::metadata::page_index::{PageIndex, PageIndexBuilder, PageIndexProvider};
 use crate::file::metadata::thrift::parquet_metadata_from_bytes;
 use crate::file::metadata::{
     ColumnChunkMask, ColumnChunkMetaData, PageIndexPolicy, ParquetMetaData, ParquetMetaDataOptions,
@@ -29,8 +34,6 @@ use crate::file::metadata::{
 use crate::file::page_index::column_index::ColumnIndexMetaData;
 use crate::file::page_index::index_reader::{decode_column_index, decode_offset_index};
 use crate::file::page_index::offset_index::OffsetIndexMetaData;
-use bytes::Bytes;
-use std::ops::Range;
 
 /// Helper struct for metadata parsing
 ///
@@ -47,7 +50,6 @@ mod inner {
 
     use super::*;
     use crate::encryption::decrypt::FileDecryptionProperties;
-    use crate::errors::Result;
 
     /// API for decoding metadata that may be encrypted
     #[derive(Debug, Default)]
@@ -105,7 +107,7 @@ mod inner {
         column: &ColumnChunkMetaData,
         row_group_index: usize,
         col_index: usize,
-    ) -> crate::errors::Result<ColumnIndexMetaData> {
+    ) -> Result<ColumnIndexMetaData> {
         use crate::encryption::decrypt::CryptoContext;
         match &column.column_crypto_metadata {
             Some(crypto_metadata) => {
@@ -133,7 +135,7 @@ mod inner {
         column: &ColumnChunkMetaData,
         row_group_index: usize,
         col_index: usize,
-    ) -> crate::errors::Result<OffsetIndexMetaData> {
+    ) -> Result<OffsetIndexMetaData> {
         use crate::encryption::decrypt::CryptoContext;
         match &column.column_crypto_metadata {
             Some(crypto_metadata) => {
@@ -159,7 +161,6 @@ mod inner {
 #[cfg(not(feature = "encryption"))]
 mod inner {
     use super::*;
-    use crate::errors::Result;
     use std::sync::Arc;
     /// parallel implementation when encryption feature is not enabled
     ///
@@ -205,7 +206,7 @@ mod inner {
         column: &ColumnChunkMetaData,
         _row_group_index: usize,
         _col_index: usize,
-    ) -> crate::errors::Result<ColumnIndexMetaData> {
+    ) -> Result<ColumnIndexMetaData> {
         decode_column_index(bytes, column.column_type())
     }
 
@@ -215,7 +216,7 @@ mod inner {
         _column: &ColumnChunkMetaData,
         _row_group_index: usize,
         _col_index: usize,
-    ) -> crate::errors::Result<OffsetIndexMetaData> {
+    ) -> Result<OffsetIndexMetaData> {
         decode_offset_index(bytes)
     }
 }
@@ -230,105 +231,114 @@ mod inner {
 pub(crate) fn decode_metadata(
     buf: &[u8],
     options: Option<&ParquetMetaDataOptions>,
-) -> crate::errors::Result<ParquetMetaData> {
+) -> Result<ParquetMetaData> {
     parquet_metadata_from_bytes(buf, options)
 }
 
-/// Parses the column indexes of the column chunks `mask` selects and adds them to the metadata.
+/// Parses page indexes from the bytes that `index_bytes` gives for the byte range of each.
 ///
 /// Arguments
-/// * `metadata` - The ParquetMetaData to which the parsed column index will be added.
+/// * `metadata` - The footer metadata describing the page index locations.
 /// * `column_index_policy` - The policy for handling column index parsing (e.g.,
 ///   Required, Optional, Skip).
-/// * `mask` - The column chunks whose column indexes are parsed; the others have
-///   [`ColumnIndexMetaData::NONE`].
-/// * `index_bytes` - The bytes of a range of the file that holds a column index.
-pub(crate) fn parse_column_index(
-    metadata: &mut ParquetMetaData,
+/// * `offset_index_policy` - The policy for handling offset index parsing (e.g.,
+///   Required, Optional, Skip).
+/// * `column_index_mask` - The row groups and leaf columns whose column indexes are parsed.
+///   Ignored when `column_index_policy` is [`PageIndexPolicy::Skip`].
+/// * `offset_index_mask` - The row groups and leaf columns whose offset indexes are parsed.
+///   Ignored when `offset_index_policy` is [`PageIndexPolicy::Skip`].
+/// * `index_bytes` - The bytes of a range of the file that holds a selected index.
+pub(crate) fn parse_page_index(
+    metadata: &ParquetMetaData,
+    column_index_policy: PageIndexPolicy,
+    offset_index_policy: PageIndexPolicy,
+    column_index_mask: &ColumnChunkMask,
+    offset_index_mask: &ColumnChunkMask,
+    index_bytes: impl Fn(Range<u64>) -> Result<Bytes>,
+) -> Result<Option<PageIndex>> {
+    let num_row_groups = metadata.num_row_groups();
+    let num_columns = metadata.file_metadata().schema_descr().num_columns();
+    let mut builder = PageIndexBuilder::default();
+
+    if column_index_policy != PageIndexPolicy::Skip {
+        builder.allocate_column_indexes(num_row_groups, num_columns);
+        parse_column_index(
+            metadata,
+            column_index_policy,
+            column_index_mask,
+            &mut builder,
+            &index_bytes,
+        )?;
+    }
+    if offset_index_policy != PageIndexPolicy::Skip {
+        builder.allocate_offset_indexes(num_row_groups, num_columns);
+        parse_offset_index(
+            metadata,
+            offset_index_policy,
+            offset_index_mask,
+            &mut builder,
+            &index_bytes,
+        )?;
+    }
+
+    let page_index = builder.build();
+    if page_index.has_column_indexes() || page_index.has_offset_indexes() {
+        Ok(Some(page_index))
+    } else {
+        Ok(None)
+    }
+}
+
+fn parse_column_index(
+    metadata: &ParquetMetaData,
     column_index_policy: PageIndexPolicy,
     mask: &ColumnChunkMask,
-    index_bytes: impl Fn(Range<u64>) -> crate::errors::Result<Bytes>,
-) -> crate::errors::Result<()> {
+    page_index_builder: &mut PageIndexBuilder,
+    index_bytes: impl Fn(Range<u64>) -> Result<Bytes>,
+) -> Result<()> {
     if column_index_policy == PageIndexPolicy::Skip {
         return Ok(());
     }
-    let num_row_groups = metadata.num_row_groups();
-    let index = metadata
-        .row_groups()
-        .iter()
-        .enumerate()
-        .map(|(rg_idx, x)| {
-            let selected = mask.includes_row_group(rg_idx, num_row_groups);
-            let num_columns = x.columns().len();
-            x.columns()
-                .iter()
-                .enumerate()
-                .map(|(col_idx, c)| match c.column_index_range() {
-                    Some(r) if selected && mask.includes_column(col_idx, num_columns) => {
-                        inner::parse_single_column_index(
-                            &index_bytes(r)?,
-                            metadata,
-                            c,
-                            rg_idx,
-                            col_idx,
-                        )
-                    }
-                    _ => Ok(ColumnIndexMetaData::NONE),
-                })
-                .collect::<crate::errors::Result<Vec<_>>>()
-        })
-        .collect::<crate::errors::Result<Vec<_>>>()?;
+    for rg_idx in mask.row_group_indices(metadata.num_row_groups()) {
+        let rg = metadata.row_group(rg_idx);
+        for col_idx in mask.column_indices(rg.num_columns()) {
+            let col = rg.column(col_idx);
+            if let Some(r) = col.column_index_range() {
+                let idx_bytes = index_bytes(r)?;
+                let idx =
+                    inner::parse_single_column_index(&idx_bytes, metadata, col, rg_idx, col_idx)?;
+                page_index_builder.put_column_index(idx, rg_idx, col_idx);
+            }
+        }
+    }
 
-    metadata.set_column_index(Some(index));
     Ok(())
 }
 
-/// Parses the offset indexes of the column chunks `mask` selects and adds them to the metadata;
-/// those of the others have no page locations.
-pub(crate) fn parse_offset_index(
-    metadata: &mut ParquetMetaData,
+fn parse_offset_index(
+    metadata: &ParquetMetaData,
     offset_index_policy: PageIndexPolicy,
     mask: &ColumnChunkMask,
-    index_bytes: impl Fn(Range<u64>) -> crate::errors::Result<Bytes>,
-) -> crate::errors::Result<()> {
+    page_index_builder: &mut PageIndexBuilder,
+    index_bytes: impl Fn(Range<u64>) -> Result<Bytes>,
+) -> Result<()> {
     if offset_index_policy == PageIndexPolicy::Skip {
         return Ok(());
     }
-    let row_groups = metadata.row_groups();
-    let num_row_groups = row_groups.len();
-    let mut all_indexes = Vec::with_capacity(num_row_groups);
-    for (rg_idx, x) in row_groups.iter().enumerate() {
-        let selected = mask.includes_row_group(rg_idx, num_row_groups);
-        let num_columns = x.columns().len();
-        let mut row_group_indexes = Vec::with_capacity(num_columns);
-        for (col_idx, c) in x.columns().iter().enumerate() {
-            if !(selected && mask.includes_column(col_idx, num_columns)) {
-                row_group_indexes.push(OffsetIndexMetaData::unloaded());
-                continue;
-            }
-            let result = match c.offset_index_range() {
-                Some(r) => index_bytes(r).and_then(|bytes| {
-                    inner::parse_single_offset_index(&bytes, metadata, c, rg_idx, col_idx)
-                }),
-                None => Err(general_err!("missing offset index")),
-            };
-
-            match result {
-                Ok(index) => row_group_indexes.push(index),
-                Err(e) => {
-                    if offset_index_policy == PageIndexPolicy::Required {
-                        return Err(e);
-                    } else {
-                        // Invalidate and return
-                        metadata.set_column_index(None);
-                        metadata.set_offset_index(None);
-                        return Ok(());
-                    }
-                }
+    for rg_idx in mask.row_group_indices(metadata.num_row_groups()) {
+        let rg = metadata.row_group(rg_idx);
+        for col_idx in mask.column_indices(rg.num_columns()) {
+            let col = rg.column(col_idx);
+            if let Some(r) = col.offset_index_range() {
+                let idx_bytes = index_bytes(r)?;
+                let idx =
+                    inner::parse_single_offset_index(&idx_bytes, metadata, col, rg_idx, col_idx)?;
+                page_index_builder.put_offset_index(idx, rg_idx, col_idx);
+            } else if offset_index_policy == PageIndexPolicy::Required {
+                return Err(general_err!("missing offset index"));
             }
         }
-        all_indexes.push(row_group_indexes);
     }
-    metadata.set_offset_index(Some(all_indexes));
+
     Ok(())
 }

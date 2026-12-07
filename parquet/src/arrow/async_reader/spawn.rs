@@ -104,6 +104,16 @@ where
         )
     }
 
+    fn get_metadata_ranges(
+        &mut self,
+        ranges: Vec<Range<u64>>,
+    ) -> BoxFuture<'_, Result<Vec<Bytes>>> {
+        let mut inner = self.inner.clone();
+        spawn(&self.handle, async move {
+            inner.get_metadata_ranges(ranges).await
+        })
+    }
+
     fn get_metadata<'a>(
         &'a mut self,
         options: Option<&'a ArrowReaderOptions>,

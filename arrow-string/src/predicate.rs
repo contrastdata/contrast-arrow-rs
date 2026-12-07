@@ -330,7 +330,7 @@ fn regex_like(pattern: &str, case_insensitive: bool) -> Result<Regex, ArrowError
             chars_iter.next();
         }
         _ => result.push('^'),
-    };
+    }
 
     while let Some(c) = chars_iter.next() {
         match c {
@@ -417,6 +417,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)] // Takes too long
     fn test_like_matches_as_regex() {
         fn strings(alphabet: &[&str], max_len: usize) -> Vec<String> {
             let mut all = vec![String::new()];
