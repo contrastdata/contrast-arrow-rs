@@ -69,6 +69,27 @@ impl DictIndexDecoder {
     /// Will short-circuit and return on error
     #[inline(always)]
     pub fn read<F: FnMut(&[i32]) -> Result<()>>(&mut self, len: usize, mut f: F) -> Result<usize> {
+        self.read_impl(len, false, |keys, _| f(keys))
+    }
+
+    /// Like [`Self::read`], but a single key can represent a repeated run.
+    /// The callback receives a repeat count of one for ordinary slices.
+    #[inline(always)]
+    pub(crate) fn read_runs(
+        &mut self,
+        len: usize,
+        f: impl FnMut(&[i32], usize) -> Result<()>,
+    ) -> Result<usize> {
+        self.read_impl(len, true, f)
+    }
+
+    #[inline(always)]
+    fn read_impl(
+        &mut self,
+        len: usize,
+        preserve_runs: bool,
+        mut f: impl FnMut(&[i32], usize) -> Result<()>,
+    ) -> Result<usize> {
         let total_to_read = len.min(self.max_remaining_values);
 
         let mut values_read = 0;
@@ -76,8 +97,19 @@ impl DictIndexDecoder {
         let index_buf = self.index_buf.as_mut();
         while values_read < total_to_read {
             if self.index_offset == self.index_buf_len {
-                // We've consumed the entire index buffer so we need to reload it before proceeding
-                let read = self.decoder.get_batch(index_buf)?;
+                let read = if preserve_runs {
+                    let (key, count) = self
+                        .decoder
+                        .read_indices(total_to_read - values_read, index_buf)?;
+                    if let Some(key) = key {
+                        f(&[key], count)?;
+                        values_read += count;
+                        continue;
+                    }
+                    count
+                } else {
+                    self.decoder.get_batch(index_buf)?
+                };
                 if read == 0 {
                     break;
                 }
@@ -88,7 +120,7 @@ impl DictIndexDecoder {
             let available = self.index_buf_len - self.index_offset;
             let n = available.min(total_to_read - values_read);
 
-            f(&index_buf[self.index_offset..self.index_offset + n])?;
+            f(&index_buf[self.index_offset..self.index_offset + n], 1)?;
 
             self.index_offset += n;
             values_read += n;
@@ -130,6 +162,51 @@ impl DictIndexDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_runs_preserves_buffered_indices_and_page_limit() {
+        use crate::encodings::rle::RleEncoder;
+
+        let keys: Vec<_> = [1, 8, 31, 32, 33, 1023, 1024, 1025, 4096]
+            .into_iter()
+            .flat_map(|n| (0..n).map(|i| i % 7).chain(std::iter::repeat_n(7, n)))
+            .collect();
+        let mut encoder = RleEncoder::new(3, keys.len());
+        encoder.put_batch(&keys);
+        let mut page = vec![3];
+        page.extend(encoder.consume());
+
+        // Leave part of the last run past the declared value count.
+        let len = keys.len() - 17;
+        let mut decoder = DictIndexDecoder::new(page.into(), keys.len(), Some(len)).unwrap();
+        let mut offset = 0;
+        let mut saw_run = false;
+        for n in [1, 37, 1024, 3, 1345].into_iter().cycle() {
+            let mut actual = Vec::new();
+            let read = decoder
+                .read_runs(n, |indices, repeats| {
+                    if repeats > 1 {
+                        saw_run = true;
+                        assert_eq!(indices.len(), 1);
+                    }
+                    for _ in 0..repeats {
+                        actual.extend(indices.iter().map(|&i| i as u64));
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(read, n.min(len - offset));
+            assert_eq!(actual, &keys[offset..offset + read]);
+            if read == 0 {
+                break;
+            }
+            offset += read;
+            let skip = decoder.skip(11).unwrap();
+            assert_eq!(skip, 11.min(len - offset));
+            offset += skip;
+        }
+        assert!(saw_run);
+    }
 
     #[test]
     fn test_dict_index_decoder_empty_data() {
