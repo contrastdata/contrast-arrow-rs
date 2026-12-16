@@ -56,6 +56,14 @@ fn get_array_memory_size_for_cache(array: &ArrayRef) -> usize {
     }
 }
 
+#[derive(Debug)]
+struct CacheEntry {
+    array: ArrayRef,
+    // Sizing a string view array walks every view. Reuse the admission
+    // charge when evicting the batch instead of walking it under the lock.
+    size: usize,
+}
+
 /// Row group cache that stores decoded arrow arrays at batch granularity
 ///
 /// This cache is designed to avoid duplicate decoding when the same column
@@ -63,7 +71,7 @@ fn get_array_memory_size_for_cache(array: &ArrayRef) -> usize {
 #[derive(Debug)]
 pub struct RowGroupCache {
     /// Cache storage mapping (column_idx, row_id) -> ArrayRef
-    cache: HashMap<CacheKey, ArrayRef>,
+    cache: HashMap<CacheKey, CacheEntry>,
     /// Cache granularity
     batch_size: usize,
     /// Maximum cache size in bytes
@@ -98,7 +106,13 @@ impl RowGroupCache {
             batch_id,
         };
 
-        let existing = self.cache.insert(key, array);
+        let existing = self.cache.insert(
+            key,
+            CacheEntry {
+                array,
+                size: array_size,
+            },
+        );
         assert!(existing.is_none());
         self.current_cache_size += array_size;
         true
@@ -111,7 +125,7 @@ impl RowGroupCache {
             column_idx,
             batch_id,
         };
-        self.cache.get(&key).cloned()
+        self.cache.get(&key).map(|entry| entry.array.clone())
     }
 
     /// Gets the batch size for this cache
@@ -126,8 +140,8 @@ impl RowGroupCache {
             column_idx,
             batch_id,
         };
-        if let Some(array) = self.cache.remove(&key) {
-            self.current_cache_size -= get_array_memory_size_for_cache(&array);
+        if let Some(entry) = self.cache.remove(&key) {
+            self.current_cache_size -= entry.size;
             true
         } else {
             false
@@ -162,6 +176,26 @@ mod tests {
         // Test different row_id
         let miss = cache.get(0, BatchID { val: 1000 });
         assert!(miss.is_none());
+    }
+
+    #[test]
+    fn eviction_restores_the_charge_for_string_views() {
+        use arrow_array::StringViewArray;
+        let array: ArrayRef = Arc::new(StringViewArray::from(vec![
+            Some("short"),
+            None,
+            Some("a value stored out of line"),
+        ]));
+        let size = get_array_memory_size_for_cache(&array);
+        let mut cache = RowGroupCache::new(3, size);
+        let first = BatchID { val: 0 };
+        let next = BatchID { val: 1 };
+        assert!(cache.insert(0, first, array.clone()));
+        assert!(!cache.insert(0, next, array.clone()));
+        assert!(cache.remove(0, first));
+        assert_eq!(cache.current_cache_size, 0);
+        assert!(cache.insert(0, next, array));
+        assert_eq!(cache.current_cache_size, size);
     }
 
     #[test]
