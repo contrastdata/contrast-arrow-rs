@@ -169,7 +169,11 @@ mod tests {
 
         let keys: Vec<_> = [1, 8, 31, 32, 33, 1023, 1024, 1025, 4096]
             .into_iter()
-            .flat_map(|n| (0..n).map(|i| i % 7).chain(std::iter::repeat_n(7, n)))
+            .flat_map(|n| {
+                (0..n)
+                    .map(|i| (i % 7) as u64)
+                    .chain(std::iter::repeat_n(7, n))
+            })
             .collect();
         let mut encoder = RleEncoder::new(3, keys.len());
         encoder.put_batch(&keys);
