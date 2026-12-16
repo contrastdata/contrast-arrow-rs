@@ -510,7 +510,7 @@ impl RleDecoder {
     /// caller to expand directly into its output. A repeated index consumes
     /// at most `limit` rows. Buffered indices may be read ahead as usual.
     #[cfg(feature = "arrow")]
-    #[inline]
+    #[inline(never)]
     pub(crate) fn read_indices(
         &mut self,
         limit: usize,

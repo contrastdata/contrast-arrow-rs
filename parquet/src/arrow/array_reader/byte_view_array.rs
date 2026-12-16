@@ -523,41 +523,31 @@ impl ByteViewArrayDecoderDictionary {
                 view.into()
             }
         };
-        let mut error = None;
+        // Keep the dictionary slice available throughout the gather. Record
+        // only the first bad key here and construct its error off the hot path.
+        let dictionary = dict.views.as_slice();
+        let mut invalid_key = None;
+        let mut lookup = |&key: &i32| {
+            *dictionary.get(key as usize).unwrap_or_else(|| {
+                invalid_key.get_or_insert(key);
+                &0
+            })
+        };
         let read = self.decoder.read_runs(len, |keys, repeats| {
             if repeats > 1 {
-                let key = keys[0];
-                let view = dict
-                    .views
-                    .get(key as usize)
-                    .ok_or_else(|| general_err!("invalid key={} for dictionary", key))?;
-                let view = if base_buffer_idx == 0 {
-                    *view
-                } else {
-                    rebase(*view)
-                };
+                let view = rebase(lookup(&keys[0]));
                 output.views.resize(output.views.len() + repeats, view);
-                return Ok(());
-            }
-
-            let views = keys.iter().map(|&key| match dict.views.get(key as usize) {
-                Some(&view) => view,
-                None => {
-                    if error.is_none() {
-                        error = Some(general_err!("invalid key={} for dictionary", key));
-                    }
-                    0
-                }
-            });
-            if base_buffer_idx == 0 {
-                output.views.extend(views);
+            } else if base_buffer_idx == 0 {
+                output.views.extend(keys.iter().map(&mut lookup));
             } else {
-                output.views.extend(views.map(rebase));
+                output
+                    .views
+                    .extend(keys.iter().map(&mut lookup).map(rebase));
             }
             Ok(())
         })?;
-        if let Some(e) = error {
-            return Err(e);
+        if let Some(key) = invalid_key {
+            return Err(general_err!("invalid key={} for dictionary", key));
         }
         Ok(read)
     }
@@ -819,6 +809,21 @@ mod tests {
             expected.extend([Some("short"); 128]);
             assert_eq!(strings.iter().collect::<Vec<_>>(), expected);
         }
+    }
+
+    #[test]
+    fn first_invalid_dictionary_index_survives_a_following_run() {
+        let mut decoder = ByteViewArrayColumnValueDecoder::new(&utf8_column());
+        let dict = encode_byte_array(Encoding::PLAIN, &["only".into()]);
+        decoder.set_dict(dict, 1, Encoding::PLAIN, false).unwrap();
+        // Eight two-bit indices starting with 1, then 128 copies of 2.
+        let data = Bytes::from_static(&[2, 3, 1, 0, 0x80, 2, 2]);
+        decoder
+            .set_data(Encoding::RLE_DICTIONARY, data, 136, Some(136))
+            .unwrap();
+        let mut output = ViewBuffer::with_capacity(0);
+        let error = decoder.read(&mut output, 136).unwrap_err();
+        assert!(error.to_string().contains("invalid key=1 for dictionary"));
     }
 
     #[test]

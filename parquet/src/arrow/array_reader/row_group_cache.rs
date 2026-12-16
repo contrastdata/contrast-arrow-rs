@@ -70,7 +70,7 @@ struct CacheEntry {
 /// appears in both filter predicates and output projection.
 #[derive(Debug)]
 pub struct RowGroupCache {
-    /// Cache storage mapping (column_idx, row_id) -> ArrayRef
+    /// Batches and their admission charges, keyed by column and batch ID.
     cache: HashMap<CacheKey, CacheEntry>,
     /// Cache granularity
     batch_size: usize,

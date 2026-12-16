@@ -163,5 +163,27 @@ fn criterion_benchmark(criterion: &mut Criterion) {
     }
 }
 
-criterion_group!(benches, criterion_benchmark);
+// Random keys in the cardinality sweep rarely exercise RLE. Hold cardinality
+// and output size fixed and vary the length of each run of dictionary keys.
+fn benchmark_view_runs(c: &mut Criterion) {
+    const ROWS: usize = 1_000_000;
+    let schema = override_schema(DataType::Utf8View);
+    let mut group = c.benchmark_group("Utf8View_dictionary_runs");
+    group.throughput(criterion::Throughput::Elements(ROWS as u64));
+    for &len in STRING_LENS {
+        let pool = build_value_pool(100, len);
+        for run in [1, 8, 32, 64, 128, 1024] {
+            let column =
+                StringArray::from_iter_values((0..ROWS).map(|i| &pool[(i / run) % pool.len()]));
+            let file = write_parquet(column);
+            let id = BenchmarkId::new(format!("len={len}"), run);
+            group.bench_function(id, |b| {
+                b.iter(|| assert_eq!(read_as(&file, schema.clone()), ROWS));
+            });
+        }
+    }
+    group.finish();
+}
+
+criterion_group!(benches, criterion_benchmark, benchmark_view_runs);
 criterion_main!(benches);
