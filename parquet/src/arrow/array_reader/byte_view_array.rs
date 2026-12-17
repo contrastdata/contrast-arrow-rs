@@ -527,11 +527,12 @@ impl ByteViewArrayDecoderDictionary {
         // only the first bad key here and construct its error off the hot path.
         let dictionary = dict.views.as_slice();
         let mut invalid_key = None;
-        let mut lookup = |&key: &i32| {
-            *dictionary.get(key as usize).unwrap_or_else(|| {
+        let mut lookup = |&key: &i32| match dictionary.get(key as usize) {
+            Some(&v) => v,
+            None => {
                 invalid_key.get_or_insert(key);
-                &0
-            })
+                0
+            }
         };
         let read = self.decoder.read_runs(len, |keys, repeats| {
             if repeats > 1 {

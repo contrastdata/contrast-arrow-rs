@@ -213,6 +213,24 @@ mod tests {
     }
 
     #[test]
+    fn zero_bit_run_is_bounded_by_requested_and_remaining_values() {
+        // A single-entry dictionary, 128 repeats and only 100 non-null values.
+        let data = Bytes::from_static(&[0, 0x80, 2]);
+        let mut decoder = DictIndexDecoder::new(data, 128, Some(100)).unwrap();
+        for (requested, expected) in [(0, 0), (40, 40), (128, 60), (1, 0)] {
+            let mut produced = 0;
+            let read = decoder
+                .read_runs(requested, |keys, repeats| {
+                    assert_eq!(keys, &[0]);
+                    produced += repeats;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!((read, produced), (expected, expected));
+        }
+    }
+
+    #[test]
     fn test_dict_index_decoder_empty_data() {
         let Err(err) = DictIndexDecoder::new(Bytes::new(), 0, None) else {
             panic!("expected error");
