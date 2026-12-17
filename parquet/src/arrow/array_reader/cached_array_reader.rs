@@ -212,26 +212,25 @@ impl ArrayReader for CachedArrayReader {
         while read < num_records {
             let batch_id = self.get_batch_id_from_position(self.outer_position);
 
-            // Check local cache first
-            let cached = if let Some(array) = self.local_cache.get(&batch_id) {
-                Some(Arc::clone(array))
+            // Keep one reference until consume_batch. Repeated selections
+            // from the same batch only need its length.
+            let cached_len = if let Some(array) = self.local_cache.get(&batch_id) {
+                Some(array.len())
             } else {
-                // If not in local cache, i.e., we are consumer, check shared cache
-                let cache_content = self
+                let cached = self
                     .shared_cache
                     .read()
                     .unwrap()
                     .get(self.column_idx, batch_id);
-                if let Some(array) = cache_content.as_ref() {
-                    // Store in local cache for later use in consume_batch
-                    self.local_cache.insert(batch_id, Arc::clone(array));
-                }
-                cache_content
+                cached.map(|array| {
+                    let len = array.len();
+                    self.local_cache.insert(batch_id, array);
+                    len
+                })
             };
 
-            match cached {
-                Some(array) => {
-                    let array_len = array.len();
+            match cached_len {
+                Some(array_len) => {
                     if array_len + batch_id.val * self.batch_size > self.outer_position {
                         // the cache batch has some records that we can select
                         let v = array_len + batch_id.val * self.batch_size - self.outer_position;

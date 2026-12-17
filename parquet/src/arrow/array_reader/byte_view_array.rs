@@ -30,7 +30,7 @@ use crate::schema::types::ColumnDescPtr;
 use crate::util::utf8::check_valid_utf8;
 use arrow_array::{ArrayRef, builder::make_view};
 use arrow_buffer::Buffer;
-use arrow_data::ByteView;
+use arrow_data::{ByteView, MAX_INLINE_VIEW_LEN};
 use arrow_schema::DataType as ArrowType;
 use bytes::Bytes;
 use std::any::Any;
@@ -514,47 +514,47 @@ impl ByteViewArrayDecoderDictionary {
         // Pre-reserve output capacity to avoid per-chunk reallocation in extend
         output.views.reserve(len);
 
-        let mut error = None;
-        let read = self.decoder.read(len, |keys| {
-            if base_buffer_idx == 0 {
-                // the dictionary buffers are the last buffers in output, we can directly use the views
-                output
-                    .views
-                    .extend(keys.iter().map(|k| match dict.views.get(*k as usize) {
-                        Some(&view) => view,
-                        None => {
-                            if error.is_none() {
-                                error = Some(general_err!("invalid key={} for dictionary", *k));
-                            }
-                            0
-                        }
-                    }));
+        let rebase = |view: u128| {
+            if view as u32 <= MAX_INLINE_VIEW_LEN {
+                view
+            } else {
+                let mut view = ByteView::from(view);
+                view.buffer_index += base_buffer_idx;
+                view.into()
+            }
+        };
+        // Defer the error until the batch is complete, preserving the first
+        // bad key. Keep bookkeeping off the packed path and copy a whole
+        // view from the selected reference on each iteration.
+        #[cold]
+        #[inline(never)]
+        fn invalid(invalid_key: &mut Option<i32>, key: i32) -> &'static u128 {
+            invalid_key.get_or_insert(key);
+            &0
+        }
+
+        let dictionary = dict.views.as_slice();
+        let mut invalid_key = None;
+        let mut lookup = |&key: &i32| {
+            *dictionary
+                .get(key as usize)
+                .unwrap_or_else(|| invalid(&mut invalid_key, key))
+        };
+        let read = self.decoder.read_runs(len, |keys, repeats| {
+            if repeats > 1 {
+                let view = rebase(lookup(&keys[0]));
+                output.views.resize(output.views.len() + repeats, view);
+            } else if base_buffer_idx == 0 {
+                output.views.extend(keys.iter().map(&mut lookup));
             } else {
                 output
                     .views
-                    .extend(keys.iter().map(|k| match dict.views.get(*k as usize) {
-                        Some(&view) => {
-                            let len = view as u32;
-                            if len <= 12 {
-                                view
-                            } else {
-                                let mut view = ByteView::from(view);
-                                view.buffer_index += base_buffer_idx;
-                                view.into()
-                            }
-                        }
-                        None => {
-                            if error.is_none() {
-                                error = Some(general_err!("invalid key={} for dictionary", *k));
-                            }
-                            0
-                        }
-                    }));
+                    .extend(keys.iter().map(&mut lookup).map(rebase));
             }
             Ok(())
         })?;
-        if let Some(e) = error {
-            return Err(e);
+        if let Some(key) = invalid_key {
+            return Err(general_err!("invalid key={} for dictionary", key));
         }
         Ok(read)
     }
@@ -776,6 +776,77 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn dictionary_runs_across_reads_skips_and_packed_indices() {
+        let long = "string held in the dictionary buffer";
+        let dictionary = encode_byte_array(Encoding::PLAIN, &["short".into(), long.into()]);
+        // One-bit keys: 128 ones, eight packed keys starting with zero,
+        // then 128 zeros. Read and skip across both boundaries.
+        let data = Bytes::from_static(&[1, 0x80, 2, 1, 3, 0xaa, 0x80, 2, 0]);
+        for rebase in [false, true] {
+            let mut decoder = ByteViewArrayColumnValueDecoder::new(&utf8_column());
+            decoder
+                .set_dict(dictionary.clone(), 2, Encoding::PLAIN, false)
+                .unwrap();
+            decoder
+                .set_data(Encoding::RLE_DICTIONARY, data.clone(), 264, None)
+                .unwrap();
+            let mut output = ViewBuffer::with_capacity(0);
+            if rebase {
+                output.append_block(Buffer::from(b"unrelated data".as_slice()));
+            }
+
+            assert_eq!(decoder.read(&mut output, 1).unwrap(), 1);
+            assert_eq!(decoder.skip_values(119).unwrap(), 119);
+            assert_eq!(decoder.read(&mut output, 11).unwrap(), 11);
+            assert_eq!(decoder.skip_values(3).unwrap(), 3);
+            assert_eq!(decoder.read(&mut output, 200).unwrap(), 130);
+            assert_eq!(decoder.read(&mut output, 1).unwrap(), 0);
+            let array = output.into_array(None, &ArrowType::Utf8View);
+            let strings = array.as_any().downcast_ref::<StringViewArray>().unwrap();
+            let mut expected = vec![Some(long); 9];
+            expected.extend([
+                Some("short"),
+                Some(long),
+                Some("short"),
+                Some("short"),
+                Some(long),
+            ]);
+            expected.extend([Some("short"); 128]);
+            assert_eq!(strings.iter().collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[test]
+    fn first_invalid_dictionary_index_survives_a_following_run() {
+        let mut decoder = ByteViewArrayColumnValueDecoder::new(&utf8_column());
+        let dict = encode_byte_array(Encoding::PLAIN, &["only".into()]);
+        decoder.set_dict(dict, 1, Encoding::PLAIN, false).unwrap();
+        // Eight two-bit indices starting with 1, then 128 copies of 2.
+        let data = Bytes::from_static(&[2, 3, 1, 0, 0x80, 2, 2]);
+        decoder
+            .set_data(Encoding::RLE_DICTIONARY, data, 136, Some(136))
+            .unwrap();
+        let mut output = ViewBuffer::with_capacity(0);
+        let error = decoder.read(&mut output, 136).unwrap_err();
+        assert!(error.to_string().contains("invalid key=1 for dictionary"));
+    }
+
+    #[test]
+    fn invalid_repeated_dictionary_key() {
+        let mut decoder = ByteViewArrayColumnValueDecoder::new(&utf8_column());
+        let dict = encode_byte_array(Encoding::PLAIN, &["only".into()]);
+        decoder.set_dict(dict, 1, Encoding::PLAIN, false).unwrap();
+        // Repeat index 1 with only one dictionary entry.
+        let data = Bytes::from_static(&[1, 0x80, 2, 1]);
+        decoder
+            .set_data(Encoding::RLE_DICTIONARY, data, 128, Some(128))
+            .unwrap();
+        let mut output = ViewBuffer::with_capacity(0);
+        let error = decoder.read(&mut output, 128).unwrap_err();
+        assert!(error.to_string().contains("invalid key=1 for dictionary"));
+    }
 
     #[test]
     fn test_byte_array_string_view_decoder() {

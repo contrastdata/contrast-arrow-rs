@@ -503,11 +503,46 @@ impl RleDecoder {
 
     #[inline(never)]
     pub fn get_batch<T: BitPacking + Clone>(&mut self, buffer: &mut [T]) -> Result<usize> {
+        self.get_batch_impl(buffer, false)
+    }
+
+    /// Fill the index buffer as usual, but leave long RLE runs for the
+    /// caller to expand directly into its output. A repeated index consumes
+    /// at most `limit` rows. Buffered indices may be read ahead as usual.
+    #[cfg(feature = "arrow")]
+    #[inline(never)]
+    pub(crate) fn read_indices(
+        &mut self,
+        limit: usize,
+        indices: &mut [i32],
+    ) -> Result<(Option<i32>, usize)> {
+        let n = self.get_batch_impl(indices, true)?;
+        if n != 0 || self.rle_left == 0 {
+            return Ok((None, n));
+        }
+
+        let count = limit.min(self.rle_left as usize);
+        self.rle_left -= count as u32;
+        Ok((Some(self.current_value.unwrap() as i32), count))
+    }
+
+    #[inline(always)]
+    fn get_batch_impl<T: BitPacking + Clone>(
+        &mut self,
+        buffer: &mut [T],
+        stop_at_repeat: bool,
+    ) -> Result<usize> {
         assert!(size_of::<T>() <= size_of::<u64>());
 
         let mut values_read = 0;
         while values_read < buffer.len() {
             if self.rle_left > 0 {
+                // Keep small runs together with their packed neighbours. A
+                // separate callback for each would fragment the gather loop.
+                const MIN_REPEAT: u32 = 32;
+                if stop_at_repeat && self.rle_left >= MIN_REPEAT {
+                    break;
+                }
                 let num_values = cmp::min(buffer.len() - values_read, self.rle_left as usize);
                 let repeated_value = T::from_u64(self.current_value.unwrap());
                 buffer[values_read..values_read + num_values].fill(repeated_value);
