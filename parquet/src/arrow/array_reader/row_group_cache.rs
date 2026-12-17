@@ -18,6 +18,7 @@
 use arrow_array::{Array, ArrayRef};
 use arrow_schema::DataType;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Starting row ID for this batch
 ///
@@ -62,8 +63,11 @@ fn get_array_memory_size_for_cache(array: &ArrayRef) -> usize {
 /// appears in both filter predicates and output projection.
 #[derive(Debug)]
 pub struct RowGroupCache {
-    /// Cache storage mapping (column_idx, row_id) -> ArrayRef
-    cache: HashMap<CacheKey, ArrayRef>,
+    /// Cache storage mapping (column_idx, row_id) -> the array and the bytes it was counted as
+    ///
+    /// Keeping the counted size avoids measuring the array again on removal, which for a
+    /// view array means reading every view after it has left the CPU cache.
+    cache: HashMap<CacheKey, (ArrayRef, usize)>,
     /// Cache granularity
     batch_size: usize,
     /// Maximum cache size in bytes
@@ -98,7 +102,7 @@ impl RowGroupCache {
             batch_id,
         };
 
-        let existing = self.cache.insert(key, array);
+        let existing = self.cache.insert(key, (array, array_size));
         assert!(existing.is_none());
         self.current_cache_size += array_size;
         true
@@ -111,7 +115,7 @@ impl RowGroupCache {
             column_idx,
             batch_id,
         };
-        self.cache.get(&key).cloned()
+        self.cache.get(&key).map(|(array, _)| Arc::clone(array))
     }
 
     /// Gets the batch size for this cache
@@ -126,8 +130,8 @@ impl RowGroupCache {
             column_idx,
             batch_id,
         };
-        if let Some(array) = self.cache.remove(&key) {
-            self.current_cache_size -= get_array_memory_size_for_cache(&array);
+        if let Some((_, size)) = self.cache.remove(&key) {
+            self.current_cache_size -= size;
             true
         } else {
             false
@@ -139,7 +143,6 @@ impl RowGroupCache {
 mod tests {
     use super::*;
     use arrow_array::{ArrayRef, Int32Array};
-    use std::sync::Arc;
 
     #[test]
     fn test_cache_basic_operations() {
