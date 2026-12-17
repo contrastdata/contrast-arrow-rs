@@ -483,11 +483,10 @@ pub(crate) fn decode_page(
                         ));
                     }
 
-                    let decompressed = Bytes::from(decompressed);
-                    if let Some((cache, at)) = page_cache {
-                        cache.offer(at, &decompressed);
+                    match page_cache {
+                        Some((cache, at)) => cache.offer_owned(at, decompressed),
+                        None => Bytes::from(decompressed),
                     }
-                    decompressed
                 }
             }
         }
@@ -1377,6 +1376,74 @@ mod tests {
     use crate::util::test_common::file_util::{get_test_file, get_test_path};
 
     use super::*;
+
+    #[cfg(feature = "snap")]
+    #[test]
+    fn test_decode_page_shares_the_owned_buffer() {
+        #[derive(Debug, Default)]
+        struct Cache(std::sync::Mutex<Option<Bytes>>);
+
+        impl PageCache for Cache {
+            fn get(&self, offset: u64) -> Option<Bytes> {
+                assert_eq!(offset, 42);
+                self.0.lock().unwrap().clone()
+            }
+
+            fn offer(&self, _: u64, _: &Bytes) {
+                panic!("expected an owned page")
+            }
+
+            fn offer_owned(&self, offset: u64, page: Vec<u8>) -> Bytes {
+                assert_eq!(offset, 42);
+                let original = page.as_ptr();
+                let page = Bytes::from_owner(page);
+                assert_eq!(original, page.as_ptr());
+                *self.0.lock().unwrap() = Some(page.clone());
+                page
+            }
+        }
+
+        let mut codec = crate::compression::create_codec(Compression::SNAPPY, &Default::default())
+            .unwrap()
+            .unwrap();
+        let mut data = vec![1, 2];
+        codec.compress(&[3, 4, 5, 6], &mut data).unwrap();
+        let header = PageHeader {
+            r#type: PageType::DATA_PAGE_V2,
+            uncompressed_page_size: 6,
+            compressed_page_size: data.len() as i32,
+            data_page_header: None,
+            index_page_header: None,
+            dictionary_page_header: None,
+            crc: None,
+            data_page_header_v2: Some(DataPageHeaderV2 {
+                num_nulls: 0,
+                num_rows: 1,
+                num_values: 1,
+                encoding: Encoding::PLAIN,
+                definition_levels_byte_length: 2,
+                repetition_levels_byte_length: 0,
+                is_compressed: Some(true),
+                statistics: None,
+            }),
+        };
+        let cache = Cache::default();
+        let mut decode = || {
+            decode_page(
+                header.clone(),
+                Bytes::from(data.clone()),
+                Type::INT32,
+                Some(&mut codec),
+                Some((&cache, 42)),
+            )
+            .unwrap()
+        };
+        let first = decode();
+        let second = decode();
+        assert_eq!(first.buffer().as_ptr(), second.buffer().as_ptr());
+        cache.0.lock().unwrap().take();
+        assert_eq!(first.buffer().as_ref(), &[1, 2, 3, 4, 5, 6]);
+    }
 
     #[test]
     fn test_decode_page_invalid_offset() {

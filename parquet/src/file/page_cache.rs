@@ -38,4 +38,16 @@ pub trait PageCache: Send + Sync + Debug {
     /// Offers the decompressed bytes `page` of the page whose compressed bytes start at `offset`,
     /// right after decompressing them; the cache may keep them or not.
     fn offer(&self, offset: u64, page: &Bytes);
+
+    /// Offers a newly decompressed page and returns the same bytes for the decoder.
+    ///
+    /// A cache with its own memory accounting can take ownership of the allocation,
+    /// sharing its buffer with the decoder even if the entry is evicted during the read.
+    /// Implementations must preserve the contents and length, including any level bytes.
+    /// The default forwards the page to [`Self::offer`] without copying it.
+    fn offer_owned(&self, offset: u64, page: Vec<u8>) -> Bytes {
+        let page = Bytes::from(page);
+        self.offer(offset, &page);
+        page
+    }
 }
