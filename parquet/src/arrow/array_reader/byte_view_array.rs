@@ -523,16 +523,22 @@ impl ByteViewArrayDecoderDictionary {
                 view.into()
             }
         };
-        // Keep the dictionary slice available throughout the gather. Record
-        // only the first bad key here and construct its error off the hot path.
+        // Defer the error until the batch is complete, preserving the first
+        // bad key. Keep bookkeeping off the packed path and copy a whole
+        // view from the selected reference on each iteration.
+        #[cold]
+        #[inline(never)]
+        fn invalid(invalid_key: &mut Option<i32>, key: i32) -> &'static u128 {
+            invalid_key.get_or_insert(key);
+            &0
+        }
+
         let dictionary = dict.views.as_slice();
         let mut invalid_key = None;
-        let mut lookup = |&key: &i32| match dictionary.get(key as usize) {
-            Some(&v) => v,
-            None => {
-                invalid_key.get_or_insert(key);
-                0
-            }
+        let mut lookup = |&key: &i32| {
+            *dictionary
+                .get(key as usize)
+                .unwrap_or_else(|| invalid(&mut invalid_key, key))
         };
         let read = self.decoder.read_runs(len, |keys, repeats| {
             if repeats > 1 {
