@@ -1016,6 +1016,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)] // Zstd calls native C functions unsupported by Miri
     fn test_codec_zstd_output_is_that_of_an_own_context() {
         let inputs = zstd_inputs();
         let levels = [1, 3, 9, 19];
@@ -1043,6 +1044,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)] // Zstd calls native C functions unsupported by Miri
     fn test_codec_zstd_on_many_threads_at_once() {
         let inputs = zstd_inputs();
         let expected = [1, 3]
