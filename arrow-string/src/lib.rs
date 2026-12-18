@@ -31,6 +31,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs)]
 
+mod adjacent_search;
 mod binary_like;
 mod binary_predicate;
 pub mod concat_elements;
