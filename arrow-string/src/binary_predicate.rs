@@ -51,9 +51,12 @@ impl<'a> BinaryPredicate<'a> {
         T: ArrayAccessor<Item = &'i [u8]>,
     {
         match self {
-            Self::Contains(finder) => BooleanArray::from_unary(array, |haystack| {
-                finder.find(haystack).is_some() != negate
-            }),
+            Self::Contains(finder) => crate::adjacent_search::contains(&array, finder, negate)
+                .unwrap_or_else(|| {
+                    BooleanArray::from_unary(array, |haystack| {
+                        finder.find(haystack).is_some() != negate
+                    })
+                }),
             Self::StartsWith(v) => {
                 if let Some(view_array) = array.as_any().downcast_ref::<BinaryViewArray>() {
                     let nulls = view_array.logical_nulls();
