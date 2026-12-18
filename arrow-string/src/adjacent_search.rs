@@ -142,7 +142,16 @@ fn views(views: &[u128], buffers: &[Buffer], finder: &Finder<'_>) -> BooleanBuff
     // gathered from a dictionary or by `take` point anywhere, and searching
     // them one at a time is cheaper. Each chunk notes this for the next.
     let mut adjacent = false;
+    // When nearly every value matches, each hit restarts the search at the
+    // next value, so searching values together saves nothing and its
+    // bookkeeping costs. After such a chunk, search the next `PROBE` chunks
+    // one value at a time.
+    let mut dense_until = 0;
     for (index, chunk) in views.chunks(LANES).enumerate() {
+        if index < dense_until {
+            words.push(one_by_one::<false>(chunk, buffers, finder).0);
+            continue;
+        }
         let mut word = 0;
         // Out-of-line values, and those that follow the previous one.
         let mut out_of_line = 0;
@@ -209,6 +218,9 @@ fn views(views: &[u128], buffers: &[Buffer], finder: &Finder<'_>) -> BooleanBuff
             }
         }
         words.push(word);
+        if adjacent && word.count_ones() as usize * 4 >= chunk.len() * 3 {
+            dense_until = index + 1 + PROBE;
+        }
         if adjacent || index % PROBE == 0 {
             adjacent = following * 2 >= out_of_line && out_of_line > 1;
         }
