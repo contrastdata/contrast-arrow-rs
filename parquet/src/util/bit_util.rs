@@ -1781,8 +1781,7 @@ mod tests {
         use rand::{RngExt, SeedableRng, rngs::StdRng};
         let mut rng = StdRng::seed_from_u64(7);
         for len in 0..=20 {
-            let bytes: Vec<u8> = (0..len).map(|_| rng.random::<u8>()).collect();
-            let buffer = Bytes::from(bytes);
+            let buffer: Vec<u8> = (0..len).map(|_| rng.random::<u8>()).collect();
             for skip_bits in 0..=8 * len {
                 for num_bytes in 0..=8 {
                     let mut fast = BitReader::from(buffer.clone());
