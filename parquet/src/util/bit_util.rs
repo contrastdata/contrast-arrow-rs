@@ -972,6 +972,7 @@ impl BitReader {
 
         // First align bit offset to byte offset
         if self.bit_offset != 0 {
+            i += self.get_batch_unaligned(&mut batch[..values_to_read], num_bits, true);
             while i < values_to_read && self.bit_offset != 0 {
                 batch[i] = self
                     .get_value(num_bits)
@@ -1025,6 +1026,9 @@ impl BitReader {
         }
 
         // Read any trailing values
+        if i < values_to_read {
+            i += self.get_batch_unaligned(&mut batch[i..values_to_read], num_bits, false);
+        }
         while i < values_to_read {
             let value = self
                 .get_value(num_bits)
@@ -1034,6 +1038,53 @@ impl BitReader {
         }
 
         values_to_read
+    }
+
+    /// Reads values into `batch` with one unaligned 64-bit load each, for the values that the
+    /// block unpackers cannot take: those before the first value that starts on a byte
+    /// boundary (if `until_aligned`), and those after the last whole block. A bit-packed run
+    /// of a Parquet hybrid RLE stream holds a multiple of 8 values, so short runs of dictionary
+    /// indices or levels end up here, and reading them one by one with
+    /// [`BitReader::get_value`] cost more than decoding them.
+    ///
+    /// Stops early when a value would start in the last 7 bytes of the buffer, where a 64-bit
+    /// load does not fit, or (if `until_aligned`) when the next value starts on a byte
+    /// boundary. Returns the number of values read.
+    // Out of line: most reads end on a whole block and never get here, and inlining this
+    // twice into `get_batch` slowed the reads that do not.
+    #[inline(never)]
+    fn get_batch_unaligned<T: BitPacking>(
+        &mut self,
+        batch: &mut [T],
+        num_bits: usize,
+        until_aligned: bool,
+    ) -> usize {
+        // A value plus its shift within its first byte must fit in the load.
+        if num_bits > 56 || self.buffer.len() < 8 {
+            return 0;
+        }
+        let mask = u64::MAX.checked_shr((64 - num_bits) as u32).unwrap_or(0);
+        let last_load = self.buffer.len() - 8;
+        let mut position = self.byte_offset * 8 + self.bit_offset;
+        let mut read = 0;
+        for value in batch.iter_mut() {
+            let byte = position / 8;
+            if byte > last_load || (until_aligned && position % 8 == 0) {
+                break;
+            }
+            let word = u64::from_le_bytes(self.buffer[byte..byte + 8].try_into().unwrap());
+            *value = T::from_u64((word >> (position % 8)) & mask);
+            position += num_bits;
+            read += 1;
+        }
+        // Keep the reader's invariant: when `bit_offset` is not 0, `buffered_values` holds
+        // the bytes from `byte_offset`.
+        self.byte_offset = position / 8;
+        self.bit_offset = position % 8;
+        if self.bit_offset != 0 {
+            self.load_buffered_values();
+        }
+        read
     }
 
     /// Skips `num_values` bit-packed values of `num_bits` bits, advancing the
@@ -1702,6 +1753,64 @@ mod tests {
                 num_bits,
                 i
             );
+        }
+    }
+
+    /// Reads every value back through random mixes of `get_batch` (of any length, so that
+    /// reads start inside bytes and end short of whole blocks), `get_value` and `skip`, at
+    /// every bit width, up to the end of buffers of every length near the 8-byte load size.
+    #[test]
+    fn get_batch_matches_get_value_from_any_position() {
+        use rand::{RngExt, SeedableRng, rngs::StdRng};
+        let mut rng = StdRng::seed_from_u64(42);
+        for num_bits in 0..=64 {
+            for total in [0, 1, 7, 8, 9, 15, 23, 40, 63, 64, 65, 200, 1000] {
+                let mask = u64::MAX.checked_shr(64 - num_bits as u32).unwrap_or(0);
+                let values: Vec<u64> = (0..total).map(|_| rng.random::<u64>() & mask).collect();
+                let mut writer = BitWriter::new(ceil(num_bits * total, 8) + 8);
+                values.iter().for_each(|v| writer.put_value(*v, num_bits));
+                let buffer = writer.consume();
+                for _ in 0..4 {
+                    let mut reader = BitReader::from(buffer.clone());
+                    let mut at = 0;
+                    while at < total {
+                        let n = rng.random_range(1..=(total - at).min(80));
+                        match rng.random_range(0..4) {
+                            0 => {
+                                let v: u64 = reader.get_value(num_bits).unwrap();
+                                assert_eq!(v, values[at], "bits {num_bits} total {total} at {at}");
+                                at += 1;
+                            }
+                            1 => {
+                                assert_eq!(reader.skip(n, num_bits), n);
+                                at += n;
+                            }
+                            _ if num_bits <= 32 => {
+                                let mut batch = vec![0u32; n];
+                                assert_eq!(reader.get_batch(&mut batch, num_bits), n);
+                                for (k, v) in batch.iter().enumerate() {
+                                    assert_eq!(
+                                        *v as u64,
+                                        values[at + k],
+                                        "bits {num_bits} total {total} at {at}+{k}"
+                                    );
+                                }
+                                at += n;
+                            }
+                            _ => {
+                                let mut batch = vec![0u64; n];
+                                assert_eq!(reader.get_batch(&mut batch, num_bits), n);
+                                assert_eq!(
+                                    batch,
+                                    values[at..at + n],
+                                    "bits {num_bits} total {total} at {at}"
+                                );
+                                at += n;
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
