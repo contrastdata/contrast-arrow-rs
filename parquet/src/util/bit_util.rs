@@ -1786,8 +1786,8 @@ mod tests {
                 for num_bytes in 0..=8 {
                     let mut fast = BitReader::from(buffer.clone());
                     let mut slow = BitReader::from(buffer.clone());
-                    assert!(fast.skip(skip_bits, 1) == skip_bits);
-                    assert!(slow.skip(skip_bits, 1) == skip_bits);
+                    assert_eq!(fast.skip(skip_bits, 1), skip_bits);
+                    assert_eq!(slow.skip(skip_bits, 1), skip_bits);
                     let at = format!("len {len} skip {skip_bits} bytes {num_bytes}");
                     let expected = slow.get_aligned::<u64>(num_bytes);
                     assert_eq!(fast.get_aligned_u64(num_bytes), expected, "{at}");
