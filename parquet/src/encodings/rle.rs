@@ -777,7 +777,7 @@ impl RleDecoder {
             } else {
                 self.rle_left = num_values;
                 let value_width = bit_util::ceil(self.bit_width as usize, u8::BITS as usize);
-                let value = bit_reader.get_aligned::<u64>(value_width).ok_or_else(|| {
+                let value = bit_reader.get_aligned_u64(value_width).ok_or_else(|| {
                     general_err!("parquet_data_error: not enough data for RLE decoding")
                 })?;
                 if self.bit_width < u64::BITS as u8 && value >= (1_u64 << self.bit_width) {
