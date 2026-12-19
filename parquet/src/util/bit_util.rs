@@ -1213,6 +1213,24 @@ impl BitReader {
         Some(v)
     }
 
+    /// Reads the `num_bytes`-byte little-endian value (at most 8 bytes) that starts at the next
+    /// byte boundary, as [`BitReader::get_aligned`] does, with one 64-bit load when 8 bytes
+    /// remain: the value of a run of a hybrid RLE stream, read once per run.
+    #[inline]
+    pub(crate) fn get_aligned_u64(&mut self, num_bytes: usize) -> Option<u64> {
+        debug_assert!(num_bytes <= 8);
+        let offset = self.get_byte_offset();
+        match self.buffer.get(offset..offset + 8) {
+            Some(bytes) => {
+                self.byte_offset = offset + num_bytes;
+                self.bit_offset = 0;
+                let mask = u64::MAX.checked_shr(64 - 8 * num_bytes as u32).unwrap_or(0);
+                Some(u64::from_le_bytes(bytes.try_into().unwrap()) & mask)
+            }
+            None => self.get_aligned::<u64>(num_bytes),
+        }
+    }
+
     /// Reads a VLQ-encoded (in little-endian order) integer from the stream.
     ///
     /// The encoded integer must start at the beginning of a byte; the reader
