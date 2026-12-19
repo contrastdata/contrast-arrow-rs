@@ -658,27 +658,54 @@ impl RleDecoder {
         T: Default + Clone,
     {
         debug_assert!(buffer.len() >= max_values);
+        let mut index_buf = self
+            .index_buf
+            .take()
+            .unwrap_or_else(|| Box::new([0; RLE_DECODER_INDEX_BUFFER_SIZE]));
+        let read = self.get_batch_with_dict_in(dict, buffer, max_values, &mut index_buf);
+        self.index_buf = Some(index_buf);
+        read
+    }
 
+    /// [`Self::get_batch_with_dict`], with `index_buf` to gather indices in.
+    ///
+    /// The indices of consecutive bit-packed and short RLE runs are gathered and looked up
+    /// together once `index_buf` fills, rather than run by run: dictionary indices come in
+    /// runs of a few dozen values, each of which would otherwise pay for a lookup of its own.
+    /// The first `pending` indices of `index_buf` are those of
+    /// `buffer[values_read - pending..values_read]`.
+    #[inline(always)]
+    fn get_batch_with_dict_in<T>(
+        &mut self,
+        dict: &[T],
+        buffer: &mut [T],
+        max_values: usize,
+        index_buf: &mut [i32; RLE_DECODER_INDEX_BUFFER_SIZE],
+    ) -> Result<usize>
+    where
+        T: Default + Clone,
+    {
+        let mut pending = 0;
         let mut values_read = 0;
         while values_read < max_values {
-            let index_buf = self.index_buf.get_or_insert_with(|| Box::new([0; 1024]));
-
             if self.rle_left > 0 {
                 let num_values = cmp::min(max_values - values_read, self.rle_left as usize);
-                let dict_idx = self.current_value.unwrap() as usize;
-                let dict_value = dict
-                    .get(dict_idx)
-                    .ok_or_else(|| {
-                        general_err!(
-                            "dictionary index out of bounds: the len is {} but the index is {}",
-                            dict.len(),
-                            dict_idx
-                        )
-                    })?
-                    .clone();
-
-                buffer[values_read..values_read + num_values].fill(dict_value);
-
+                let dict_idx = self.current_value.unwrap();
+                if num_values <= SHORT_RLE_RUN
+                    && pending + num_values <= index_buf.len()
+                    && dict_idx < dict.len() as u64
+                {
+                    index_buf[pending..pending + num_values].fill(dict_idx as i32);
+                    pending += num_values;
+                } else {
+                    lookup_dict(dict, index_buf, pending, &mut buffer[..values_read])?;
+                    pending = 0;
+                    let dict_value = dict
+                        .get(dict_idx as usize)
+                        .ok_or_else(|| dict_index_out_of_bounds(dict_idx, dict.len()))?
+                        .clone();
+                    buffer[values_read..values_read + num_values].fill(dict_value);
+                }
                 self.rle_left -= num_values as u32;
                 values_read += num_values;
             } else if self.bit_packed_left > 0 {
@@ -686,73 +713,30 @@ impl RleDecoder {
                     .bit_reader
                     .as_mut()
                     .ok_or_else(|| general_err!("bit_reader should be set"))?;
-
-                loop {
-                    let to_read = index_buf
-                        .len()
-                        .min(max_values - values_read)
-                        .min(self.bit_packed_left as usize);
-
-                    if to_read == 0 {
-                        break;
-                    }
-
-                    let num_values = bit_reader
-                        .get_batch::<i32>(&mut index_buf[..to_read], self.bit_width as usize);
-                    if num_values == 0 {
-                        // Handle writers which truncate the final block
-                        self.bit_packed_left = 0;
-                        break;
-                    }
-                    {
-                        #[cold]
-                        #[inline(never)]
-                        fn oob(max_idx: u32, dict_len: usize) -> ParquetError {
-                            general_err!(
-                                "dictionary index out of bounds: the len is {} but the index is {}",
-                                dict_len,
-                                max_idx
-                            )
-                        }
-                        const CHUNK: usize = 16;
-                        let out = &mut buffer[values_read..values_read + num_values];
-                        let idx = &index_buf[..num_values];
-                        let dict_len = dict.len();
-                        let (out_chunks, out_chunks_remainder) = out.as_chunks_mut::<CHUNK>();
-                        let (idx_chunks, idx_chunks_remainder) = idx.as_chunks::<CHUNK>();
-                        for (out_chunk, idx_chunk) in out_chunks.iter_mut().zip(idx_chunks) {
-                            // u32 max-reduction instead of `.all(|&i| ..)`: `.all`
-                            // short-circuits and blocks autovectorisation. Negative
-                            // i32 cast to u32 becomes a large value so the bounds
-                            // check still rejects it.
-                            let max_idx = idx_chunk.iter().fold(0u32, |acc, &i| acc.max(i as u32));
-                            if (max_idx as usize) >= dict_len {
-                                return Err(oob(max_idx, dict_len));
-                            }
-                            for (b, i) in out_chunk.iter_mut().zip(idx_chunk.iter()) {
-                                // SAFETY: all indices checked above to be in bounds
-                                b.clone_from(unsafe { dict.get_unchecked(*i as usize) });
-                            }
-                        }
-                        for (b, i) in out_chunks_remainder.iter_mut().zip(idx_chunks_remainder) {
-                            let dict_idx = *i as usize;
-                            if dict_idx >= dict_len {
-                                return Err(oob(*i as u32, dict_len));
-                            }
-                            // SAFETY: bounds checked above
-                            b.clone_from(unsafe { dict.get_unchecked(dict_idx) });
-                        }
-                    }
+                let to_read = (index_buf.len() - pending)
+                    .min(max_values - values_read)
+                    .min(self.bit_packed_left as usize);
+                let num_values = bit_reader.get_batch::<i32>(
+                    &mut index_buf[pending..pending + to_read],
+                    self.bit_width as usize,
+                );
+                if num_values < to_read {
+                    // Handle writers which truncate the final block
+                    self.bit_packed_left = 0;
+                } else {
                     self.bit_packed_left -= num_values as u32;
-                    values_read += num_values;
-                    if num_values < to_read {
-                        break;
-                    }
                 }
+                pending += num_values;
+                values_read += num_values;
             } else if !self.reload()? {
                 break;
             }
+            if pending == index_buf.len() {
+                lookup_dict(dict, index_buf, pending, &mut buffer[..values_read])?;
+                pending = 0;
+            }
         }
+        lookup_dict(dict, index_buf, pending, &mut buffer[..values_read])?;
 
         Ok(values_read)
     }
@@ -795,6 +779,60 @@ impl RleDecoder {
     }
 }
 
+/// The most values of an RLE run of dictionary indices that [`RleDecoder::get_batch_with_dict`]
+/// looks up with the indices around it; a longer run fills its values directly.
+const SHORT_RLE_RUN: usize = 64;
+
+/// Writes `dict[index_buf[i]]` for each of the first `pending` indices to the last `pending`
+/// values of `out`.
+#[inline]
+fn lookup_dict<T: Clone>(
+    dict: &[T],
+    index_buf: &[i32],
+    pending: usize,
+    out: &mut [T],
+) -> Result<()> {
+    const CHUNK: usize = 16;
+    let out = &mut out[out.len() - pending..];
+    let idx = &index_buf[..pending];
+    let dict_len = dict.len();
+    let (out_chunks, out_chunks_remainder) = out.as_chunks_mut::<CHUNK>();
+    let (idx_chunks, idx_chunks_remainder) = idx.as_chunks::<CHUNK>();
+    for (out_chunk, idx_chunk) in out_chunks.iter_mut().zip(idx_chunks) {
+        // u32 max-reduction instead of `.all(|&i| ..)`: `.all`
+        // short-circuits and blocks autovectorisation. Negative
+        // i32 cast to u32 becomes a large value so the bounds
+        // check still rejects it.
+        let max_idx = idx_chunk.iter().fold(0u32, |acc, &i| acc.max(i as u32));
+        if (max_idx as usize) >= dict_len {
+            return Err(dict_index_out_of_bounds(max_idx as u64, dict_len));
+        }
+        for (b, i) in out_chunk.iter_mut().zip(idx_chunk.iter()) {
+            // SAFETY: all indices checked above to be in bounds
+            b.clone_from(unsafe { dict.get_unchecked(*i as u32 as usize) });
+        }
+    }
+    for (b, i) in out_chunks_remainder.iter_mut().zip(idx_chunks_remainder) {
+        let dict_idx = *i as u32 as usize;
+        if dict_idx >= dict_len {
+            return Err(dict_index_out_of_bounds(dict_idx as u64, dict_len));
+        }
+        // SAFETY: bounds checked above
+        b.clone_from(unsafe { dict.get_unchecked(dict_idx) });
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn dict_index_out_of_bounds(index: u64, dict_len: usize) -> ParquetError {
+    general_err!(
+        "dictionary index out of bounds: the len is {} but the index is {}",
+        dict_len,
+        index
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -803,6 +841,66 @@ mod tests {
     use rand::{self, RngExt, SeedableRng, distr::StandardUniform, rng};
 
     const MAX_WIDTH: usize = 32;
+
+    /// `get_batch_with_dict` reads what looking up each value does, across bit-packed runs and
+    /// RLE runs of every length, in calls of every size, and rejects a call that meets an
+    /// index past the dictionary.
+    #[test]
+    fn get_batch_with_dict_matches_lookups() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(11);
+        for bit_width in [1u8, 2, 3, 5, 8, 9, 12, 16, 17, 20, 31] {
+            let max = 1u64 << bit_width.min(20);
+            for _ in 0..10 {
+                let mut values = vec![];
+                while values.len() < 5000 {
+                    let len = rng.random_range(1..=200);
+                    if rng.random_bool(0.5) {
+                        let value = rng.random_range(0..max);
+                        values.extend(std::iter::repeat_n(value, len));
+                    } else {
+                        values.extend((0..len).map(|_| rng.random_range(0..max)));
+                    }
+                }
+                let mut encoder = RleEncoder::new(bit_width, 64 * 1024);
+                values.iter().for_each(|value| encoder.put(*value));
+                let data: Bytes = encoder.consume().into();
+                // The whole range of the bit width, then half of it.
+                for dict_len in [max, max.div_ceil(2)] {
+                    let dict: Vec<u64> = (0..dict_len).map(|i| i * 3 + 1).collect();
+                    let expected: Vec<u64> = values.iter().map(|v| v * 3 + 1).collect();
+                    let mut decoder = RleDecoder::new(bit_width);
+                    decoder.set_data(data.clone()).unwrap();
+                    let mut out = vec![0; values.len()];
+                    let mut at = 0;
+                    let mut failed = false;
+                    while at < values.len() {
+                        let n = rng.random_range(1..=3000).min(values.len() - at);
+                        match decoder.get_batch_with_dict(&dict, &mut out[at..], n) {
+                            Ok(read) => {
+                                assert_eq!(read, n);
+                                at += read;
+                            }
+                            Err(_) => {
+                                failed = true;
+                                break;
+                            }
+                        }
+                    }
+                    let case = format!("width {bit_width} dict {dict_len} at {at}");
+                    match values.iter().position(|value| *value >= dict_len) {
+                        None => {
+                            assert!(!failed, "{case}");
+                            assert_eq!(out, expected, "{case}");
+                        }
+                        Some(first) => {
+                            assert!(failed && at <= first, "{case} first {first}");
+                            assert_eq!(out[..at], expected[..at], "{case}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_rle_decode_int32() {
