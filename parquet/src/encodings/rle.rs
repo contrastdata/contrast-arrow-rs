@@ -793,7 +793,8 @@ fn lookup_dict<T: Clone>(
     out: &mut [T],
 ) -> Result<()> {
     const CHUNK: usize = 16;
-    let out = &mut out[out.len() - pending..];
+    let start = out.len() - pending;
+    let out = &mut out[start..];
     let idx = &index_buf[..pending];
     let dict_len = dict.len();
     let (out_chunks, out_chunks_remainder) = out.as_chunks_mut::<CHUNK>();
