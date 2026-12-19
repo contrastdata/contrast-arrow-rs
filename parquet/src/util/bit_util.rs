@@ -1069,7 +1069,7 @@ impl BitReader {
         let mut read = 0;
         for value in batch.iter_mut() {
             let byte = position / 8;
-            if byte > last_load || (until_aligned && position % 8 == 0) {
+            if byte > last_load || (until_aligned && position.is_multiple_of(8)) {
                 break;
             }
             let word = u64::from_le_bytes(self.buffer[byte..byte + 8].try_into().unwrap());
