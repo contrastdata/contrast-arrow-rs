@@ -1774,6 +1774,33 @@ mod tests {
         }
     }
 
+    /// `get_aligned_u64` reads what `get_aligned::<u64>` does and leaves the reader at the same
+    /// place, from any bit position, for every width, near the end of the buffer too.
+    #[test]
+    fn get_aligned_u64_matches_get_aligned() {
+        use rand::{RngExt, SeedableRng, rngs::StdRng};
+        let mut rng = StdRng::seed_from_u64(7);
+        for len in 0..=20 {
+            let bytes: Vec<u8> = (0..len).map(|_| rng.random::<u8>()).collect();
+            let buffer = Bytes::from(bytes);
+            for skip_bits in 0..=8 * len {
+                for num_bytes in 0..=8 {
+                    let mut fast = BitReader::from(buffer.clone());
+                    let mut slow = BitReader::from(buffer.clone());
+                    assert!(fast.skip(skip_bits, 1) == skip_bits);
+                    assert!(slow.skip(skip_bits, 1) == skip_bits);
+                    let at = format!("len {len} skip {skip_bits} bytes {num_bytes}");
+                    let expected = slow.get_aligned::<u64>(num_bytes);
+                    assert_eq!(fast.get_aligned_u64(num_bytes), expected, "{at}");
+                    if expected.is_some() {
+                        assert_eq!(fast.get_byte_offset(), slow.get_byte_offset(), "{at}");
+                        assert_eq!(fast.get_value::<u8>(5), slow.get_value::<u8>(5), "{at}");
+                    }
+                }
+            }
+        }
+    }
+
     /// Reads every value back through random mixes of `get_batch` (of any length, so that
     /// reads start inside bytes and end short of whole blocks), `get_value` and `skip`, at
     /// every bit width, up to the end of buffers of every length near the 8-byte load size.
