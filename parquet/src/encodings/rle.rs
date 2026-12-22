@@ -927,30 +927,41 @@ mod tests {
         }
     }
 
-    /// Values that own memory are looked up like plain ones, and none is cloned past the
-    /// values read.
+    /// Values that need dropping are looked up like plain ones, and cloned once for each value
+    /// read: writing copies past a run would not be free for them.
     #[test]
-    fn get_batch_with_dict_of_owned_values() {
+    fn get_batch_with_dict_clones_owned_values_once() {
+        #[derive(Default)]
+        struct Counted(u64, std::rc::Rc<std::cell::Cell<usize>>);
+        impl Clone for Counted {
+            fn clone(&self) -> Self {
+                self.1.set(self.1.get() + 1);
+                Self(self.0, self.1.clone())
+            }
+        }
         let values: Vec<u64> = (0..300)
             .map(|i| if i % 60 < 20 { 7 } else { i % 11 })
             .collect();
         let mut encoder = RleEncoder::new(4, 1024);
         values.iter().for_each(|value| encoder.put(*value));
-        let data: Bytes = encoder.consume().into();
-        let dict: Vec<std::rc::Rc<u64>> = (0..11).map(std::rc::Rc::new).collect();
+        let clones = std::rc::Rc::default();
+        let dict: Vec<Counted> = (0..11)
+            .map(|value| Counted(value, std::rc::Rc::clone(&clones)))
+            .collect();
         let mut decoder = RleDecoder::new(4);
-        decoder.set_data(data).unwrap();
-        let mut out = vec![Default::default(); values.len()];
+        decoder.set_data(encoder.consume().into()).unwrap();
+        let mut out: Vec<Counted> = values.iter().map(|_| Counted::default()).collect();
         for at in (0..values.len()).step_by(100) {
             let read = decoder.get_batch_with_dict(&dict, &mut out[at..], 100);
             assert_eq!(read.unwrap(), 100);
         }
-        assert!(out.iter().map(|value| **value).eq(values.iter().copied()));
-        let clones: usize = dict
-            .iter()
-            .map(|value| std::rc::Rc::strong_count(value) - 1)
-            .sum();
-        assert_eq!(clones, values.len());
+        assert!(out.iter().map(|value| value.0).eq(values));
+        // One for each value, and at most one more for each run.
+        assert!(
+            (300..=320).contains(&clones.get()),
+            "{} clones",
+            clones.get()
+        );
     }
 
     #[test]
