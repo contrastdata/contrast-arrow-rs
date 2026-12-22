@@ -1213,6 +1213,45 @@ impl BitReader {
         Some(v)
     }
 
+    /// Decodes groups of 8 values of `num_bits` bits, one 64-bit load a value, and passes each
+    /// group and the next item of `out` to `write`. Returns the number of groups read.
+    ///
+    /// Stops when `out` is full or fewer bytes are left than the loads of a group span, and
+    /// reads nothing if the next value does not start on a byte boundary or `num_bits` is more
+    /// than 32. If `write` fails its error is returned and the reader does not advance.
+    #[inline(always)]
+    pub(crate) fn get_groups_of_8<O>(
+        &mut self,
+        num_bits: usize,
+        out: &mut [O],
+        mut write: impl FnMut([u32; 8], &mut O) -> Result<()>,
+    ) -> Result<usize> {
+        if self.bit_offset != 0 || num_bits > 32 {
+            return Ok(0);
+        }
+        let mask = ((1_u64 << num_bits) - 1) as u32;
+        // The last value of a group starts in byte `7 * num_bits / 8`.
+        let span = 7 * num_bits / 8 + 8;
+        let mut rest = &self.buffer[self.byte_offset..];
+        let mut groups = 0;
+        for out in out {
+            let Some(bytes) = rest.get(..span) else {
+                break;
+            };
+            let group = std::array::from_fn(|i| {
+                let bit = i * num_bits;
+                // SAFETY: `i <= 7`, so the 8 bytes from `bit / 8` are within the `span` bytes
+                let word = unsafe { bytes.as_ptr().add(bit / 8).cast::<u64>().read_unaligned() };
+                (u64::from_le(word) >> (bit % 8)) as u32 & mask
+            });
+            write(group, out)?;
+            rest = &rest[num_bits..];
+            groups += 1;
+        }
+        self.byte_offset += groups * num_bits;
+        Ok(groups)
+    }
+
     /// Reads the `num_bytes`-byte little-endian value (at most 8 bytes) that starts at the next
     /// byte boundary, as [`BitReader::get_aligned`] does, with one 64-bit load when 8 bytes
     /// remain: the value of a run of a hybrid RLE stream, read once per run.
@@ -1771,6 +1810,59 @@ mod tests {
                 num_bits,
                 i
             );
+        }
+    }
+
+    /// `get_groups_of_8` reads what `get_value` does at every bit width, and stops at the end
+    /// of `out`, inside a byte and near the end of the buffer, from where `get_value` goes on.
+    #[test]
+    fn get_groups_of_8_matches_get_value() {
+        use rand::{RngExt, SeedableRng, rngs::StdRng};
+        let mut rng = StdRng::seed_from_u64(3);
+        for num_bits in 0..=33 {
+            for len in [0, 1, 7, 8, 9, 40, 100] {
+                let buffer: Vec<u8> = (0..len).map(|_| rng.random::<u8>()).collect();
+                for room in [0, 1, 5, 200] {
+                    let mut groups = BitReader::from(buffer.clone());
+                    let mut single = BitReader::from(buffer.clone());
+                    let mut out = vec![[0_u32; 8]; room];
+                    let read = groups
+                        .get_groups_of_8(num_bits, &mut out, |group, out| {
+                            *out = group;
+                            Ok(())
+                        })
+                        .unwrap();
+                    let case = format!("bits {num_bits} len {len} room {room} read {read}");
+                    // All groups are read but those within 8 bytes of the end.
+                    let whole = if num_bits > 32 {
+                        0
+                    } else {
+                        (len / num_bits.max(1)).min(room)
+                    };
+                    assert!(read <= room && (len < 8 || (read + 8) >= whole), "{case}");
+                    for value in out[..read].as_flattened() {
+                        assert_eq!(
+                            single.get_value::<u64>(num_bits),
+                            Some(*value as u64),
+                            "{case}"
+                        );
+                    }
+                    assert_eq!(
+                        groups.get_value::<u8>(3),
+                        single.get_value::<u8>(3),
+                        "{case}"
+                    );
+                    // Inside a byte, nothing is read.
+                    if groups.bit_offset != 0 {
+                        assert_eq!(
+                            groups
+                                .get_groups_of_8(num_bits, &mut out, |_, _| Ok(()))
+                                .unwrap(),
+                            0
+                        );
+                    }
+                }
+            }
         }
     }
 
