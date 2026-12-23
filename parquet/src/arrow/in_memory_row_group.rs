@@ -16,15 +16,17 @@
 // under the License.
 
 use crate::arrow::ProjectionMask;
-use crate::arrow::array_reader::RowGroups;
+use crate::arrow::array_reader::{RowGroups, SharedBatches};
 use crate::arrow::arrow_reader::RowSelection;
 use crate::column::page::{PageIterator, PageReader};
 use crate::errors::ParquetError;
 use crate::file::metadata::page_index::RowGroupPageIndex;
 use crate::file::metadata::{ParquetMetaData, RowGroupMetaData};
-use crate::file::page_cache::PageCache;
+use crate::file::page_cache::{ArrayCache, BatchKey, PageCache};
 use crate::file::page_index::offset_index::PageLocation;
 use crate::file::reader::{ChunkReader, Length, SerializedPageReader};
+use arrow_array::{Array, ArrayRef};
+use arrow_schema::DataType;
 use bytes::{Buf, Bytes};
 use std::ops::Range;
 use std::sync::Arc;
@@ -40,6 +42,9 @@ pub(crate) struct InMemoryRowGroup<'a> {
     pub(crate) metadata: &'a ParquetMetaData,
     /// The decompressed pages of the file, if the caller keeps them.
     pub(crate) page_cache: Option<Arc<dyn PageCache>>,
+    /// How many rows of each batch are selected, if a selection leaves some out and the caller
+    /// keeps decoded batches.
+    pub(crate) selected: Option<Arc<[usize]>>,
 }
 
 /// What ranges to fetch for the columns in this row group
@@ -304,6 +309,21 @@ impl RowGroups for InMemoryRowGroup<'_> {
         self.row_count
     }
 
+    fn array_cache(&self, i: usize) -> Option<SharedBatches> {
+        let (cache, complete) = match self.column_chunks[i].as_deref()? {
+            ColumnChunkData::Decoded(batches) => (Arc::clone(batches) as _, true),
+            ColumnChunkData::Dense { .. } => (self.page_cache.as_ref()?.arrays()?, false),
+            // It lacks the pages that a selection leaves out, which a whole batch may need.
+            ColumnChunkData::Sparse { .. } => return None,
+        };
+        Some(SharedBatches {
+            cache,
+            row_group: self.row_group_idx,
+            complete,
+            selected: self.selected.clone(),
+        })
+    }
+
     /// Return chunks for column i
     fn column_chunks(&self, i: usize) -> crate::errors::Result<Box<dyn PageIterator>> {
         match &self.column_chunks[i] {
@@ -367,6 +387,68 @@ pub(crate) enum ColumnChunkData {
     },
     /// Full column chunk and the offset within the original file
     Dense { offset: usize, data: Bytes },
+    /// The decoded batches of every row that is read, in place of the column chunk's bytes.
+    Decoded(Arc<DecodedBatches>),
+}
+
+/// The batches of a column of a row group that have a selected row, held so that the cache they
+/// come from cannot drop one before it is read.
+#[derive(Debug)]
+pub(crate) struct DecodedBatches {
+    /// The key of the row group's first batch.
+    first: BatchKey,
+    /// Every batch of the row group, `None` if none of its rows is selected.
+    batches: Vec<Option<ArrayRef>>,
+}
+
+impl DecodedBatches {
+    /// The batches that are `selected` of a row group of `row_count` rows, if `cache` has them
+    /// all, each of `data_type`. `first` is the key of the row group's first batch in the column.
+    pub(crate) fn find(
+        cache: &dyn ArrayCache,
+        first: BatchKey,
+        data_type: &DataType,
+        selected: &[usize],
+        row_count: usize,
+    ) -> Option<Self> {
+        let size = first.batch_size;
+        let batches = selected
+            .iter()
+            .enumerate()
+            .map(|(batch, &selected)| {
+                if selected == 0 {
+                    return Some(None);
+                }
+                let length = size.min(row_count - batch * size);
+                cache
+                    .get(&BatchKey { batch, ..first })
+                    .filter(|array| array.len() == length && array.data_type() == data_type)
+                    .map(Some)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self { first, batches })
+    }
+
+    /// The rows of the batches held, of a row group of `row_count` rows.
+    pub(crate) fn held_rows(&self, row_count: usize) -> RowSelection {
+        let size = self.first.batch_size;
+        let held = self
+            .batches
+            .iter()
+            .enumerate()
+            .filter(|(_, batch)| batch.is_some())
+            .map(|(batch, _)| batch * size..row_count.min((batch + 1) * size));
+        RowSelection::from_consecutive_ranges(held, row_count)
+    }
+}
+
+impl ArrayCache for DecodedBatches {
+    fn get(&self, key: &BatchKey) -> Option<ArrayRef> {
+        let same_column = BatchKey { batch: 0, ..*key } == self.first;
+        self.batches.get(key.batch).filter(|_| same_column)?.clone()
+    }
+
+    fn offer(&self, _key: &BatchKey, _batch: &ArrayRef) {}
 }
 
 impl ColumnChunkData {
@@ -387,6 +469,9 @@ impl ColumnChunkData {
                 let start = start as usize - *offset;
                 Ok(data.slice(start..))
             }
+            ColumnChunkData::Decoded(_) => Err(general_err!(
+                "Internal Error: the bytes of a decoded column chunk were not fetched"
+            )),
         }
     }
 }
@@ -397,6 +482,7 @@ impl Length for ColumnChunkData {
         match &self {
             ColumnChunkData::Sparse { length, .. } => *length as u64,
             ColumnChunkData::Dense { data, .. } => data.len() as u64,
+            ColumnChunkData::Decoded(_) => 0,
         }
     }
 }
