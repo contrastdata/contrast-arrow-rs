@@ -28,6 +28,7 @@ use crate::arrow::record_reader::buffer::ValuesBuffer;
 use crate::column::page::PageIterator;
 use crate::column::reader::decoder::ColumnValueDecoder;
 use crate::file::metadata::ParquetMetaData;
+use crate::file::page_cache::ArrayCache;
 use crate::file::reader::{FilePageIterator, FileReader};
 
 mod builder;
@@ -46,6 +47,7 @@ mod primitive_array;
 mod row_group_cache;
 mod row_group_index;
 mod row_number;
+mod shared_array_reader;
 mod struct_array;
 
 #[cfg(test)]
@@ -70,6 +72,7 @@ pub use map_array::MapArrayReader;
 pub use null_array::NullArrayReader;
 pub use primitive_array::PrimitiveArrayReader;
 pub use row_group_cache::RowGroupCache;
+pub(crate) use shared_array_reader::SharedArrayReader;
 pub use struct_array::StructArrayReader;
 
 /// Reads Parquet data into Arrow Arrays.
@@ -152,6 +155,19 @@ pub trait ArrayReader: Send {
     }
 }
 
+/// Where the decoded batches of a column of a row group come from.
+#[derive(Debug)]
+pub struct SharedBatches {
+    /// The batches.
+    pub cache: Arc<dyn ArrayCache>,
+    /// The position of the row group in the file.
+    pub row_group: usize,
+    /// Whether the batches are all there is to read, as the column's pages were not fetched.
+    pub complete: bool,
+    /// How many rows of each batch the read selects; all of them if `None`.
+    pub selected: Option<Arc<[usize]>>,
+}
+
 /// Interface for reading data pages from the columns of one or more RowGroups.
 pub trait RowGroups {
     /// Get the number of rows in this collection
@@ -168,6 +184,11 @@ pub trait RowGroups {
 
     /// Returns the parquet metadata
     fn metadata(&self) -> &ParquetMetaData;
+
+    /// Where decoded batches of column `i` come from, if the caller keeps any.
+    fn array_cache(&self, _i: usize) -> Option<SharedBatches> {
+        None
+    }
 }
 
 impl RowGroups for Arc<dyn FileReader> {

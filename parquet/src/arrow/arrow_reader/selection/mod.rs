@@ -607,6 +607,37 @@ impl RowSelection {
         }
     }
 
+    /// How many rows of each batch of `batch_size` of `row_count` rows are selected.
+    pub(crate) fn selected_per_batch(&self, batch_size: usize, row_count: usize) -> Vec<usize> {
+        let mut selected = vec![0; row_count.div_ceil(batch_size)];
+        match &self.inner {
+            RowSelectionInner::Selectors(selectors) => {
+                let mut position = 0;
+                for selector in selectors {
+                    let end = (position + selector.row_count).min(row_count);
+                    while !selector.skip && position < end {
+                        let batch = position / batch_size;
+                        let next = end.min((batch + 1) * batch_size);
+                        selected[batch] += next - position;
+                        position = next;
+                    }
+                    position = end;
+                }
+            }
+            RowSelectionInner::Mask(selection) => {
+                let mask = selection.mask();
+                let rows = mask.len().min(row_count);
+                for (batch, selected) in selected.iter_mut().enumerate() {
+                    let start = (batch * batch_size).min(rows);
+                    *selected = mask
+                        .slice(start, batch_size.min(rows - start))
+                        .count_set_bits();
+                }
+            }
+        }
+        selected
+    }
+
     /// Trims this [`RowSelection`] removing any trailing skips
     pub(crate) fn trim(self) -> Self {
         match self.inner {
@@ -950,6 +981,23 @@ mod tests {
         Runs,
         Random,
         Clustered,
+    }
+
+    #[test]
+    fn test_selected_per_batch() {
+        let selection = RowSelection::from(vec![
+            RowSelector::skip(3),
+            RowSelector::select(6),
+            RowSelector::skip(4),
+            RowSelector::select(1),
+            RowSelector::skip(6),
+        ]);
+        // Rows 3 to 8 and 13 of 20, and of the 18 that a short last batch leaves.
+        for selection in [selection.clone(), selection.force_mask()] {
+            assert_eq!(selection.selected_per_batch(4, 20), [1, 4, 1, 1, 0]);
+            assert_eq!(selection.selected_per_batch(8, 18), [5, 2, 0]);
+            assert_eq!(selection.selected_per_batch(32, 20), [7]);
+        }
     }
 
     #[test]
