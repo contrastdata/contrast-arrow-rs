@@ -1,0 +1,421 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+//! [`SharedArrayReader`] wrapper around [`ArrayReader`]
+
+use std::any::Any;
+use std::sync::Arc;
+
+use arrow_array::{Array, ArrayRef, BooleanArray, new_empty_array};
+use arrow_buffer::BooleanBufferBuilder;
+use arrow_schema::DataType as ArrowType;
+
+use crate::arrow::array_reader::ArrayReader;
+use crate::errors::Result;
+use crate::file::page_cache::{ArrayCache, BatchKey};
+
+/// Reads the rows of a leaf column from the decoded batches that an [`ArrayCache`] has, and
+/// decodes the others.
+///
+/// It offers the cache a batch if a read asks for all of its rows. Rows of a batch that is not
+/// cached and of which a selection skips some are decoded as without a cache: decoding the rest
+/// for a later read would cost this one.
+pub(crate) struct SharedArrayReader {
+    inner: Box<dyn ArrayReader>,
+    cache: Arc<dyn ArrayCache>,
+    /// The key of the batch last looked up.
+    key: BatchKey,
+    /// That batch, if the cache had it.
+    found: Option<ArrayRef>,
+    looked_up: bool,
+    /// The rows of the row group.
+    rows: usize,
+    /// The next row to read or skip.
+    position: usize,
+    /// The next row that `inner` reads.
+    inner_position: usize,
+    /// The rows that `inner` has read and not returned.
+    inner_rows: usize,
+    /// What was read before those, in order.
+    parts: Vec<Part>,
+}
+
+/// Rows of one batch.
+struct Part {
+    batch: ArrayRef,
+    /// The first row, and which of the rows from it on are read.
+    start: usize,
+    selected: BooleanBufferBuilder,
+    rows: usize,
+}
+
+impl Part {
+    fn new(batch: ArrayRef, start: usize, rows: usize) -> Self {
+        let mut selected = BooleanBufferBuilder::new(rows);
+        selected.append_n(rows, true);
+        Self {
+            batch,
+            start,
+            selected,
+            rows,
+        }
+    }
+
+    fn finish(mut self) -> Result<ArrayRef> {
+        let length = self.selected.len();
+        let batch = if length == self.batch.len() {
+            self.batch
+        } else {
+            self.batch.slice(self.start, length)
+        };
+        if self.rows == length {
+            return Ok(batch);
+        }
+        let mask = BooleanArray::from(self.selected.finish());
+        Ok(arrow_select::filter::filter(&batch, &mask)?)
+    }
+}
+
+impl SharedArrayReader {
+    /// Whether batches of `data_type` are worth keeping decoded.
+    pub(crate) fn supports(data_type: &ArrowType) -> bool {
+        data_type.is_primitive()
+            || matches!(
+                data_type,
+                ArrowType::Boolean | ArrowType::Utf8View | ArrowType::BinaryView
+            )
+    }
+
+    pub(crate) fn new(
+        inner: Box<dyn ArrayReader>,
+        cache: Arc<dyn ArrayCache>,
+        row_group: usize,
+        column: usize,
+        rows: usize,
+        batch_size: usize,
+    ) -> Self {
+        Self {
+            inner,
+            cache,
+            key: BatchKey {
+                row_group,
+                column,
+                batch_size: batch_size.max(1),
+                batch: 0,
+            },
+            found: None,
+            looked_up: false,
+            rows,
+            position: 0,
+            inner_position: 0,
+            inner_rows: 0,
+            parts: vec![],
+        }
+    }
+
+    /// The batch of the next row, of `length` rows, if the cache has it.
+    fn find(&mut self, batch: usize, length: usize) -> Option<ArrayRef> {
+        if !self.looked_up || self.key.batch != batch {
+            self.key.batch = batch;
+            self.looked_up = true;
+            self.found = self.cache.get(&self.key).filter(|found| {
+                found.len() == length && found.data_type() == self.inner.get_data_type()
+            });
+        }
+        self.found.clone()
+    }
+
+    /// Moves the rows that `inner` has read behind the parts before them.
+    fn take_inner(&mut self) -> Result<()> {
+        if self.inner_rows > 0 {
+            let batch = self.inner.consume_batch()?;
+            self.inner_rows = 0;
+            let rows = batch.len();
+            self.parts.push(Part::new(batch, 0, rows));
+        }
+        Ok(())
+    }
+
+    /// Reads the next `rows` rows into `inner`; returns how many there were.
+    fn read_inner(&mut self, rows: usize) -> Result<usize> {
+        if self.inner_position < self.position {
+            let skipped = self
+                .inner
+                .skip_records(self.position - self.inner_position)?;
+            self.inner_position += skipped;
+            if self.inner_position < self.position {
+                return Ok(0);
+            }
+        }
+        let read = self.inner.read_records(rows)?;
+        self.inner_position += read;
+        self.inner_rows += read;
+        Ok(read)
+    }
+}
+
+impl ArrayReader for SharedArrayReader {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn get_data_type(&self) -> &ArrowType {
+        self.inner.get_data_type()
+    }
+
+    fn read_records(&mut self, num_records: usize) -> Result<usize> {
+        let mut read = 0;
+        while read < num_records && self.position < self.rows {
+            let batch_size = self.key.batch_size;
+            let batch = self.position / batch_size;
+            let first = batch * batch_size;
+            let length = batch_size.min(self.rows - first);
+            let start = self.position - first;
+            let rows = (num_records - read).min(length - start);
+            if let Some(found) = self.find(batch, length) {
+                self.take_inner()?;
+                match self.parts.last_mut() {
+                    // More rows of the batch, behind some that were skipped.
+                    Some(part)
+                        if Arc::ptr_eq(&part.batch, &found)
+                            && part.start + part.selected.len() <= start =>
+                    {
+                        let skipped = start - part.start - part.selected.len();
+                        part.selected.append_n(skipped, false);
+                        part.selected.append_n(rows, true);
+                        part.rows += rows;
+                    }
+                    _ => self.parts.push(Part::new(found, start, rows)),
+                }
+            } else if rows == length {
+                self.take_inner()?;
+                let decoded = self.read_inner(rows)?;
+                if decoded < rows {
+                    // The column has fewer rows than its row group says.
+                    self.position += decoded;
+                    return Ok(read + decoded);
+                }
+                let decoded = self.inner.consume_batch()?;
+                self.inner_rows = 0;
+                self.cache.offer(&self.key, &decoded);
+                self.parts.push(Part::new(decoded, 0, rows));
+            } else {
+                let decoded = self.read_inner(rows)?;
+                if decoded < rows {
+                    self.position += decoded;
+                    return Ok(read + decoded);
+                }
+            }
+            read += rows;
+            self.position += rows;
+        }
+        Ok(read)
+    }
+
+    fn consume_batch(&mut self) -> Result<ArrayRef> {
+        if self.parts.is_empty() && self.inner_rows > 0 {
+            self.inner_rows = 0;
+            return self.inner.consume_batch();
+        }
+        self.take_inner()?;
+        let mut parts = std::mem::take(&mut self.parts);
+        match parts.len() {
+            0 => Ok(new_empty_array(self.inner.get_data_type())),
+            1 => parts.remove(0).finish(),
+            _ => {
+                let arrays = parts
+                    .into_iter()
+                    .map(Part::finish)
+                    .collect::<Result<Vec<_>>>()?;
+                let arrays = arrays
+                    .iter()
+                    .map(|array| array.as_ref())
+                    .collect::<Vec<_>>();
+                Ok(arrow_select::concat::concat(&arrays)?)
+            }
+        }
+    }
+
+    fn skip_records(&mut self, num_records: usize) -> Result<usize> {
+        // `inner` skips them once it is next read, if it is.
+        let skipped = num_records.min(self.rows - self.position);
+        self.position += skipped;
+        Ok(skipped)
+    }
+
+    fn get_def_levels(&self) -> Option<&[i16]> {
+        None // no enclosing reader asks, see `ReaderArgs::levels_unread`
+    }
+
+    fn get_rep_levels(&self) -> Option<&[i16]> {
+        None
+    }
+
+    fn max_def_level(&self) -> i16 {
+        self.inner.max_def_level()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    use arrow_array::Int32Array;
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int32Type;
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+
+    use super::*;
+
+    /// Reads the numbers from 0 on, some of them null, and counts those it decodes.
+    struct Numbers {
+        rows: i32,
+        position: i32,
+        read: Vec<Option<i32>>,
+        decoded: Arc<Mutex<usize>>,
+    }
+
+    fn number(row: i32) -> Option<i32> {
+        (row % 7 != 3).then_some(row)
+    }
+
+    impl ArrayReader for Numbers {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn get_data_type(&self) -> &ArrowType {
+            &ArrowType::Int32
+        }
+
+        fn read_records(&mut self, batch_size: usize) -> Result<usize> {
+            let end = self.rows.min(self.position + batch_size as i32);
+            let read = (end - self.position) as usize;
+            self.read.extend((self.position..end).map(number));
+            self.position = end;
+            *self.decoded.lock().unwrap() += read;
+            Ok(read)
+        }
+
+        fn consume_batch(&mut self) -> Result<ArrayRef> {
+            Ok(Arc::new(Int32Array::from(std::mem::take(&mut self.read))))
+        }
+
+        fn skip_records(&mut self, num_records: usize) -> Result<usize> {
+            let end = self.rows.min(self.position + num_records as i32);
+            let skipped = (end - self.position) as usize;
+            self.position = end;
+            Ok(skipped)
+        }
+
+        fn get_def_levels(&self) -> Option<&[i16]> {
+            None
+        }
+
+        fn get_rep_levels(&self) -> Option<&[i16]> {
+            None
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct Batches(Mutex<HashMap<BatchKey, ArrayRef>>);
+
+    impl ArrayCache for Batches {
+        fn get(&self, key: &BatchKey) -> Option<ArrayRef> {
+            self.0.lock().unwrap().get(key).cloned()
+        }
+
+        fn offer(&self, key: &BatchKey, batch: &ArrayRef) {
+            let old = self.0.lock().unwrap().insert(*key, Arc::clone(batch));
+            assert!(old.is_none(), "{key:?} was decoded twice");
+        }
+    }
+
+    fn reader(cache: &Arc<Batches>, rows: i32) -> (SharedArrayReader, Arc<Mutex<usize>>) {
+        let decoded = Arc::new(Mutex::new(0));
+        let inner = Box::new(Numbers {
+            rows,
+            position: 0,
+            read: vec![],
+            decoded: Arc::clone(&decoded),
+        });
+        let cache = Arc::clone(cache) as Arc<dyn ArrayCache>;
+        let reader = SharedArrayReader::new(inner, cache, 0, 0, rows as usize, 10);
+        (reader, decoded)
+    }
+
+    #[test]
+    fn a_second_read_decodes_nothing() {
+        let cache = Arc::new(Batches::default());
+        for expected in [25, 0] {
+            let (mut reader, decoded) = reader(&cache, 25);
+            let mut rows = vec![];
+            for read in [10, 10, 5, 0] {
+                assert_eq!(reader.read_records(10).unwrap(), read);
+                let batch = reader.consume_batch().unwrap();
+                rows.extend(batch.as_primitive::<Int32Type>().iter());
+            }
+            assert_eq!(rows, (0..25).map(number).collect::<Vec<_>>());
+            assert_eq!(*decoded.lock().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn a_batch_read_in_part_is_not_kept() {
+        let cache = Arc::new(Batches::default());
+        let (mut reader, decoded) = reader(&cache, 25);
+        assert_eq!(reader.skip_records(2).unwrap(), 2);
+        assert_eq!(reader.read_records(3).unwrap(), 3);
+        assert_eq!(reader.consume_batch().unwrap().len(), 3);
+        assert_eq!(*decoded.lock().unwrap(), 3);
+        assert!(cache.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn any_mix_of_reads_and_skips_returns_the_selected_rows() {
+        let mut rng = StdRng::seed_from_u64(7);
+        for _ in 0..200 {
+            let rows = rng.random_range(0..64);
+            // Later rounds find what the earlier ones decoded.
+            let cache = Arc::new(Batches::default());
+            for _ in 0..4 {
+                let (mut reader, _) = reader(&cache, rows);
+                let (mut position, mut expected) = (0, vec![]);
+                while position < rows {
+                    let asked = rng.random_range(1..24);
+                    let there = asked.min(rows - position);
+                    let done = if rng.random_bool(0.5) {
+                        expected.extend((position..position + there).map(number));
+                        reader.read_records(asked as usize)
+                    } else {
+                        reader.skip_records(asked as usize)
+                    };
+                    assert_eq!(done.unwrap(), there as usize);
+                    position += there;
+                    if rng.random_bool(0.3) {
+                        let batch = reader.consume_batch().unwrap();
+                        let batch = batch.as_primitive::<Int32Type>().iter().collect::<Vec<_>>();
+                        assert_eq!(batch, std::mem::take(&mut expected));
+                    }
+                }
+                let batch = reader.consume_batch().unwrap();
+                let batch = batch.as_primitive::<Int32Type>().iter().collect::<Vec<_>>();
+                assert_eq!(batch, expected);
+            }
+        }
+    }
+}

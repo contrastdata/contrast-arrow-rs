@@ -22,7 +22,7 @@ use crate::column::page::{PageIterator, PageReader};
 use crate::errors::ParquetError;
 use crate::file::metadata::page_index::RowGroupPageIndex;
 use crate::file::metadata::{ParquetMetaData, RowGroupMetaData};
-use crate::file::page_cache::PageCache;
+use crate::file::page_cache::{ArrayCache, PageCache};
 use crate::file::page_index::offset_index::PageLocation;
 use crate::file::reader::{ChunkReader, Length, SerializedPageReader};
 use bytes::{Buf, Bytes};
@@ -302,6 +302,15 @@ pub(crate) fn page_range(location: &PageLocation) -> Range<u64> {
 impl RowGroups for InMemoryRowGroup<'_> {
     fn num_rows(&self) -> usize {
         self.row_count
+    }
+
+    fn array_cache(&self, i: usize) -> Option<(Arc<dyn ArrayCache>, usize)> {
+        // A sparse chunk lacks the pages that a selection leaves out, which a whole batch may need.
+        let Some(ColumnChunkData::Dense { .. }) = self.column_chunks[i].as_deref() else {
+            return None;
+        };
+        let arrays = self.page_cache.as_ref()?.arrays()?;
+        Some((arrays, self.row_group_idx))
     }
 
     /// Return chunks for column i

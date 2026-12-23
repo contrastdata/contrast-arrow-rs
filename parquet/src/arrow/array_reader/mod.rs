@@ -28,6 +28,7 @@ use crate::arrow::record_reader::buffer::ValuesBuffer;
 use crate::column::page::PageIterator;
 use crate::column::reader::decoder::ColumnValueDecoder;
 use crate::file::metadata::ParquetMetaData;
+use crate::file::page_cache::ArrayCache;
 use crate::file::reader::{FilePageIterator, FileReader};
 
 mod builder;
@@ -46,6 +47,7 @@ mod primitive_array;
 mod row_group_cache;
 mod row_group_index;
 mod row_number;
+mod shared_array_reader;
 mod struct_array;
 
 #[cfg(test)]
@@ -168,6 +170,12 @@ pub trait RowGroups {
 
     /// Returns the parquet metadata
     fn metadata(&self) -> &ParquetMetaData;
+
+    /// The decoded batches of the file and the position of the row group in it, if the caller
+    /// keeps them and every page of column `i` can be read.
+    fn array_cache(&self, _i: usize) -> Option<(Arc<dyn ArrayCache>, usize)> {
+        None
+    }
 }
 
 impl RowGroups for Arc<dyn FileReader> {
