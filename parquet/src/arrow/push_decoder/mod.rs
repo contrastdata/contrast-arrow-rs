@@ -3325,6 +3325,7 @@ mod test {
         use arrow_array::{Int32Array, ListArray, StructArray};
         use arrow_buffer::NullBuffer;
         use arrow_schema::{DataType, Field, Fields};
+        use std::collections::BTreeSet;
 
         const ROWS: i32 = 100;
         let number = |i: i32| (i % 7 != 3).then_some(i);
@@ -3372,6 +3373,7 @@ mod test {
             panic!("expected metadata");
         };
         let metadata = Arc::new(metadata);
+        let chunks = metadata.row_group(0).columns();
 
         let kept = Arc::new(KeptBatches::default());
         let selections = [
@@ -3401,14 +3403,18 @@ mod test {
                 builder = builder.with_row_selection(RowSelection::from(selection));
             }
             let mut decoder = builder.build().unwrap();
-            let (mut batches, mut requested) = (vec![], 0);
+            let (mut batches, mut requested) = (vec![], BTreeSet::new());
             loop {
                 match decoder.try_decode().unwrap() {
                     DecodeResult::Data(batch) => batches.push(batch),
                     DecodeResult::Finished => break,
                     DecodeResult::NeedsData(ranges) => {
-                        requested += ranges.len();
                         for range in ranges {
+                            let holds = |column: &usize| {
+                                let (start, length) = chunks[*column].byte_range();
+                                (start..start + length).contains(&range.start)
+                            };
+                            requested.insert((0..chunks.len()).find(holds).unwrap());
                             let bytes = file.slice(range.start as usize..range.end as usize);
                             decoder.push_range(range, bytes).unwrap();
                         }
@@ -3420,8 +3426,9 @@ mod test {
                 expected,
                 "{pass}"
             );
-            // All five leaves, then those in the list and the structs.
-            assert_eq!(requested, if pass == 0 { 5 } else { 3 }, "{pass}");
+            // All the leaves, then those in the list and the structs.
+            let first = if pass == 0 { 0 } else { 2 };
+            assert_eq!(requested, BTreeSet::from_iter(first..5), "{pass}");
         }
         let columns = kept
             .0
@@ -3430,7 +3437,7 @@ mod test {
             .keys()
             .map(|key| key.column)
             .collect();
-        let expected = std::collections::BTreeSet::from([0, 1, 4]);
+        let expected = BTreeSet::from([0, 1, 4]);
         assert_eq!(expected, columns);
     }
 
