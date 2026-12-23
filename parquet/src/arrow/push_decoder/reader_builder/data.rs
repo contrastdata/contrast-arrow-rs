@@ -45,6 +45,8 @@ pub(super) struct DataRequest {
     /// Optional page start offsets for each requested range. This is used
     /// to create the relevant InMemoryRowGroup
     page_start_offsets: Option<Vec<Option<Vec<u64>>>>,
+    /// See [`InMemoryRowGroup::selected`].
+    selected: Option<Arc<[usize]>>,
 }
 
 impl DataRequest {
@@ -100,6 +102,7 @@ impl DataRequest {
             column_chunks,
             ranges,
             page_start_offsets,
+            selected,
         } = self;
 
         let page_index = if parquet_metadata
@@ -121,6 +124,7 @@ impl DataRequest {
             row_group_idx,
             metadata: parquet_metadata,
             page_cache,
+            selected,
         };
 
         in_memory_row_group.fill_column_chunks(projection, page_start_offsets, chunks);
@@ -188,23 +192,25 @@ impl<'a> DataRequestBuilder<'a> {
     }
 
     /// Takes the columns of which every row to read is in a decoded batch.
-    fn take_decoded(&self, column_chunks: &mut [Option<Arc<ColumnChunkData>>]) {
-        let Some((arrays, root)) = &self.arrays else {
-            return;
-        };
+    /// Returns how many rows of each batch are selected, if a selection leaves some out.
+    fn take_decoded(
+        &self,
+        column_chunks: &mut [Option<Arc<ColumnChunkData>>],
+    ) -> Option<Arc<[usize]>> {
+        let (arrays, root) = self.arrays.as_ref()?;
         // As for the readers: no level of a flat column of such a root is asked for.
         let ParquetFieldType::Group { children } = &root.field_type else {
-            return;
+            return None;
         };
         if root.def_level != 0 || root.rep_level != 0 || root.nullable || self.batch_size == 0 {
-            return;
+            return None;
         }
         let selected = match self.selection {
-            Some(selection) => selection.selected_batches(self.batch_size, self.row_count),
-            None => vec![true; self.row_count.div_ceil(self.batch_size)],
+            Some(selection) => selection.selected_per_batch(self.batch_size, self.row_count),
+            None => vec![self.batch_size; self.row_count.div_ceil(self.batch_size)],
         };
-        if !selected.contains(&true) {
-            return;
+        if selected.iter().all(|&rows| rows == 0) {
+            return None;
         }
         for field in children {
             let ParquetFieldType::Primitive { col_idx, .. } = field.field_type else {
@@ -231,6 +237,7 @@ impl<'a> DataRequestBuilder<'a> {
             )
             .map(|batches| Arc::new(ColumnChunkData::Decoded(Arc::new(batches))));
         }
+        self.selection.map(|_| selected.into())
     }
 
     /// Set an optional row selection to apply
@@ -263,7 +270,7 @@ impl<'a> DataRequestBuilder<'a> {
             let row_group = self.parquet_metadata.row_group(self.row_group_idx);
             vec![None; row_group.columns().len()]
         });
-        self.take_decoded(&mut column_chunks);
+        let selected = self.take_decoded(&mut column_chunks);
 
         let Self {
             row_group_idx,
@@ -296,6 +303,7 @@ impl<'a> DataRequestBuilder<'a> {
             row_group_idx,
             metadata: parquet_metadata,
             page_cache: None,
+            selected: None,
         };
 
         let FetchRanges {
@@ -308,6 +316,7 @@ impl<'a> DataRequestBuilder<'a> {
             column_chunks: row_group.column_chunks,
             ranges,
             page_start_offsets,
+            selected,
         }
     }
 }
@@ -326,6 +335,7 @@ mod tests {
             column_chunks: vec![None, None],
             ranges: vec![100..100, 200..210],
             page_start_offsets: None,
+            selected: None,
         };
         let mut buffers = PushBuffers::new(1000);
         assert_eq!(request.needed_ranges(&buffers), vec![200..210]);

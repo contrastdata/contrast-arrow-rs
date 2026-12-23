@@ -37,6 +37,8 @@ use crate::file::page_cache::{ArrayCache, BatchKey};
 pub(crate) struct SharedArrayReader {
     inner: Box<dyn ArrayReader>,
     cache: Arc<dyn ArrayCache>,
+    /// See [`SharedBatches::selected`].
+    selected: Option<Arc<[usize]>>,
     /// The key of the batch last looked up.
     key: BatchKey,
     /// That batch, if the cache had it.
@@ -110,6 +112,7 @@ impl SharedArrayReader {
         Self {
             inner,
             cache: shared.cache,
+            selected: shared.selected,
             key: BatchKey {
                 row_group: shared.row_group,
                 column,
@@ -141,7 +144,11 @@ impl SharedArrayReader {
     /// Decodes all `length` rows of the batch of the next row, if the cache wants that and `inner`
     /// has not read past its first.
     fn decode_wanted(&mut self, first: usize, length: usize) -> Result<Option<ArrayRef>> {
-        if self.inner_position > first || !self.cache.wants(&self.key) {
+        let rows = match &self.selected {
+            Some(selected) => selected.get(self.key.batch).copied().unwrap_or(0),
+            None => length,
+        };
+        if self.inner_position > first || !self.cache.wants(&self.key, rows) {
             return Ok(None);
         }
         self.take_inner()?;
@@ -425,7 +432,7 @@ mod tests {
             self.kept.lock().unwrap().get(key).cloned()
         }
 
-        fn wants(&self, _key: &BatchKey) -> bool {
+        fn wants(&self, _key: &BatchKey, _rows: usize) -> bool {
             self.wants
         }
 
@@ -447,6 +454,7 @@ mod tests {
             cache: Arc::clone(cache) as _,
             row_group: 0,
             complete: false,
+            selected: None,
         };
         let reader = SharedArrayReader::new(inner, shared, 0, rows as usize, 10);
         (reader, decoded)

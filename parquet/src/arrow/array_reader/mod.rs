@@ -164,6 +164,8 @@ pub struct SharedBatches {
     pub row_group: usize,
     /// Whether the batches are all there is to read, as the column's pages were not fetched.
     pub complete: bool,
+    /// How many rows of each batch the read selects; all of them if `None`.
+    pub selected: Option<Arc<[usize]>>,
 }
 
 /// Interface for reading data pages from the columns of one or more RowGroups.

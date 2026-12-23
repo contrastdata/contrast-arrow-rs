@@ -42,6 +42,9 @@ pub(crate) struct InMemoryRowGroup<'a> {
     pub(crate) metadata: &'a ParquetMetaData,
     /// The decompressed pages of the file, if the caller keeps them.
     pub(crate) page_cache: Option<Arc<dyn PageCache>>,
+    /// How many rows of each batch are selected, if a selection leaves some out and the caller
+    /// keeps decoded batches.
+    pub(crate) selected: Option<Arc<[usize]>>,
 }
 
 /// What ranges to fetch for the columns in this row group
@@ -317,6 +320,7 @@ impl RowGroups for InMemoryRowGroup<'_> {
             cache,
             row_group: self.row_group_idx,
             complete,
+            selected: self.selected.clone(),
         })
     }
 
@@ -404,15 +408,15 @@ impl DecodedBatches {
         cache: &dyn ArrayCache,
         first: BatchKey,
         data_type: &DataType,
-        selected: &[bool],
+        selected: &[usize],
         row_count: usize,
     ) -> Option<Self> {
         let size = first.batch_size;
         let batches = selected
             .iter()
             .enumerate()
-            .map(|(batch, selected)| {
-                if !selected {
+            .map(|(batch, &selected)| {
+                if selected == 0 {
                     return Some(None);
                 }
                 let length = size.min(row_count - batch * size);

@@ -88,8 +88,8 @@ pub trait ArrayCache: Send + Sync + Debug {
     fn get(&self, key: &BatchKey) -> Option<ArrayRef>;
 
     /// Whether to decode all of the batch under `key`, which the cache does not have, and offer
-    /// it, although only some of its rows are read now. Asked once per read of the batch.
-    fn wants(&self, _key: &BatchKey) -> bool {
+    /// it, although only `rows` of its rows are read now. Asked once per read of the batch.
+    fn wants(&self, _key: &BatchKey, _rows: usize) -> bool {
         false
     }
 
