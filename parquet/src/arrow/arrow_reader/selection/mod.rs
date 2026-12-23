@@ -613,7 +613,7 @@ impl RowSelection {
             RowSelectionInner::Selectors(selectors) => {
                 let mut position = 0;
                 let mut span: Option<Range<usize>> = None;
-                for selector in selectors.iter() {
+                for selector in selectors {
                     let end = position + selector.row_count;
                     if !selector.skip && selector.row_count > 0 {
                         span = Some(span.map_or(position, |span| span.start)..end);
