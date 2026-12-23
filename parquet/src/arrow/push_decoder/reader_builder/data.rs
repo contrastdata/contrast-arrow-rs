@@ -48,6 +48,11 @@ pub(super) struct DataRequest {
 }
 
 impl DataRequest {
+    /// The column chunks read so far.
+    pub(super) fn column_chunks(&self) -> &[Option<Arc<ColumnChunkData>>] {
+        &self.column_chunks
+    }
+
     /// return what ranges are still needed to satisfy this request. Returns an empty vec
     /// if all ranges are satisfied
     pub fn needed_ranges(&self, buffers: &PushBuffers) -> Vec<Range<u64>> {
@@ -194,13 +199,13 @@ impl<'a> DataRequestBuilder<'a> {
         if root.def_level != 0 || root.rep_level != 0 || root.nullable || self.batch_size == 0 {
             return;
         }
-        let rows = match self.selection {
-            Some(selection) => selection.selected_span(),
-            None => Some(0..self.row_count),
+        let selected = match self.selection {
+            Some(selection) => selection.selected_batches(self.batch_size, self.row_count),
+            None => vec![true; self.row_count.div_ceil(self.batch_size)],
         };
-        let Some(rows) = rows.filter(|rows| !rows.is_empty() && rows.end <= self.row_count) else {
+        if !selected.contains(&true) {
             return;
-        };
+        }
         for field in children {
             let ParquetFieldType::Primitive { col_idx, .. } = field.field_type else {
                 continue;
@@ -221,7 +226,7 @@ impl<'a> DataRequestBuilder<'a> {
                 arrays.as_ref(),
                 first,
                 &field.arrow_type,
-                rows.clone(),
+                &selected,
                 self.row_count,
             )
             .map(|batches| Arc::new(ColumnChunkData::Decoded(Arc::new(batches))));

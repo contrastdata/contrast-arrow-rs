@@ -87,6 +87,12 @@ pub trait ArrayCache: Send + Sync + Debug {
     /// The batch under `key`.
     fn get(&self, key: &BatchKey) -> Option<ArrayRef>;
 
+    /// Whether to decode all of the batch under `key`, which the cache does not have, and offer
+    /// it, although only some of its rows are read now. Asked once per read of the batch.
+    fn wants(&self, _key: &BatchKey) -> bool {
+        false
+    }
+
     /// Offers the batch under `key`, right after decoding all of its rows; the cache may keep it
     /// or not.
     fn offer(&self, key: &BatchKey, batch: &ArrayRef);

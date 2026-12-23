@@ -607,28 +607,31 @@ impl RowSelection {
         }
     }
 
-    /// The rows from the first selected one to the last, or `None` if none is.
-    pub(crate) fn selected_span(&self) -> Option<Range<usize>> {
+    /// For each batch of `batch_size` of `row_count` rows, whether it has a selected row.
+    pub(crate) fn selected_batches(&self, batch_size: usize, row_count: usize) -> Vec<bool> {
+        let mut selected = vec![false; row_count.div_ceil(batch_size)];
         match &self.inner {
             RowSelectionInner::Selectors(selectors) => {
                 let mut position = 0;
-                let mut span: Option<Range<usize>> = None;
                 for selector in selectors {
-                    let end = position + selector.row_count;
-                    if !selector.skip && selector.row_count > 0 {
-                        span = Some(span.map_or(position, |span| span.start)..end);
+                    let end = (position + selector.row_count).min(row_count);
+                    if !selector.skip && position < end {
+                        selected[position / batch_size..end.div_ceil(batch_size)].fill(true);
                     }
                     position = end;
                 }
-                span
             }
             RowSelectionInner::Mask(selection) => {
                 let mask = selection.mask();
-                let first = mask.set_indices().next()?;
-                let last = (first..mask.len()).rev().find(|&row| mask.value(row))?;
-                Some(first..last + 1)
+                let rows = mask.len().min(row_count);
+                for (batch, selected) in selected.iter_mut().enumerate() {
+                    let start = (batch * batch_size).min(rows);
+                    let rows = mask.slice(start, batch_size.min(rows - start));
+                    *selected = rows.set_indices().next().is_some();
+                }
             }
         }
+        selected
     }
 
     /// Trims this [`RowSelection`] removing any trailing skips

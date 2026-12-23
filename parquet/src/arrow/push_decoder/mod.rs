@@ -3269,6 +3269,37 @@ mod test {
             assert_eq!(requested, vec![], "{policy:?}");
         }
 
+        // The batches without a selected row need not be there, whether or not rows between
+        // selected ones are read and then dropped.
+        let all = kept.0.lock().unwrap().clone();
+        for policy in policies {
+            for predicate in predicates {
+                let selected = |key: &crate::file::page_cache::BatchKey| {
+                    let start = key.row_group * 200 + key.batch * 32;
+                    let end = (start + 32).min((key.row_group + 1) * 200);
+                    // The predicate itself reads every row of "a".
+                    key.column == 0 || (start..end).any(|a| predicate(a as i64))
+                };
+                *kept.0.lock().unwrap() = all
+                    .iter()
+                    .filter(|(key, _)| selected(key))
+                    .map(|(key, batch)| (*key, Arc::clone(batch)))
+                    .collect();
+                let expected = TEST_BATCH
+                    .column(0)
+                    .as_primitive::<Int64Type>()
+                    .iter()
+                    .map(|a| a.map(predicate))
+                    .collect::<BooleanArray>();
+                let expected =
+                    arrow_select::filter::filter_record_batch(&TEST_BATCH, &expected).unwrap();
+                let (rows, requested) = decode(Some(predicate), policy, None);
+                assert_eq!(rows, expected, "{policy:?}");
+                assert_eq!(requested, vec![], "{policy:?}");
+            }
+        }
+        *kept.0.lock().unwrap() = all;
+
         // Without one of its batches a column is fetched, alone, and offers that batch again.
         let key = crate::file::page_cache::BatchKey {
             row_group: 1,

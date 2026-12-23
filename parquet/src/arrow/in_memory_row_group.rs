@@ -387,51 +387,61 @@ pub(crate) enum ColumnChunkData {
     Decoded(Arc<DecodedBatches>),
 }
 
-/// Consecutive batches of a column of a row group, held so that the cache they come from cannot
-/// drop one before it is read.
+/// The batches of a column of a row group that have a selected row, held so that the cache they
+/// come from cannot drop one before it is read.
 #[derive(Debug)]
 pub(crate) struct DecodedBatches {
-    /// The key of the first batch.
+    /// The key of the row group's first batch.
     first: BatchKey,
-    batches: Vec<ArrayRef>,
+    /// Every batch of the row group, `None` if none of its rows is selected.
+    batches: Vec<Option<ArrayRef>>,
 }
 
 impl DecodedBatches {
-    /// The batches that hold `rows` of a row group of `row_count` rows, if `cache` has them all,
-    /// each of `data_type`. `first` is the key of the row group's first batch in the column.
+    /// The batches that are `selected` of a row group of `row_count` rows, if `cache` has them
+    /// all, each of `data_type`. `first` is the key of the row group's first batch in the column.
     pub(crate) fn find(
         cache: &dyn ArrayCache,
         first: BatchKey,
         data_type: &DataType,
-        rows: Range<usize>,
+        selected: &[bool],
         row_count: usize,
     ) -> Option<Self> {
         let size = first.batch_size;
-        let batches = rows.start / size..rows.end.div_ceil(size);
-        let first = BatchKey {
-            batch: batches.start,
-            ..first
-        };
-        let batches = batches
-            .map(|batch| {
+        let batches = selected
+            .iter()
+            .enumerate()
+            .map(|(batch, selected)| {
+                if !selected {
+                    return Some(None);
+                }
                 let length = size.min(row_count - batch * size);
                 cache
                     .get(&BatchKey { batch, ..first })
                     .filter(|array| array.len() == length && array.data_type() == data_type)
+                    .map(Some)
             })
             .collect::<Option<Vec<_>>>()?;
         Some(Self { first, batches })
+    }
+
+    /// The rows of the batches held, of a row group of `row_count` rows.
+    pub(crate) fn held_rows(&self, row_count: usize) -> RowSelection {
+        let size = self.first.batch_size;
+        let held = self
+            .batches
+            .iter()
+            .enumerate()
+            .filter(|(_, batch)| batch.is_some())
+            .map(|(batch, _)| batch * size..row_count.min((batch + 1) * size));
+        RowSelection::from_consecutive_ranges(held, row_count)
     }
 }
 
 impl ArrayCache for DecodedBatches {
     fn get(&self, key: &BatchKey) -> Option<ArrayRef> {
-        let index = key.batch.checked_sub(self.first.batch)?;
-        let same_column = BatchKey {
-            batch: self.first.batch,
-            ..*key
-        } == self.first;
-        self.batches.get(index).filter(|_| same_column).cloned()
+        let same_column = BatchKey { batch: 0, ..*key } == self.first;
+        self.batches.get(key.batch).filter(|_| same_column)?.clone()
     }
 
     fn offer(&self, _key: &BatchKey, _batch: &ArrayRef) {}

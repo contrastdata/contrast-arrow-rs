@@ -597,6 +597,7 @@ impl RowGroupReaderBuilder {
                     self.row_group_offset_index(row_group_idx),
                     self.metadata.file_metadata().schema_descr().num_columns(),
                     row_count,
+                    &row_group.column_chunks,
                 );
 
                 // When this is the final predicate in the chain and an output
@@ -706,6 +707,7 @@ impl RowGroupReaderBuilder {
                     self.row_group_offset_index(row_group_idx),
                     self.metadata.file_metadata().schema_descr().num_columns(),
                     row_count,
+                    data_request.column_chunks(),
                 );
 
                 let row_group_info = RowGroupInfo {
@@ -928,6 +930,7 @@ fn prepare_selection_for_page_skipping(
     page_index: Option<RowGroupPageIndex>,
     num_columns: usize,
     total_rows: usize,
+    column_chunks: &[Option<Arc<ColumnChunkData>>],
 ) -> ReadPlanBuilder {
     // With no selection there are no skipped pages and no execution strategy
     // to prepare. Preserve Auto so a first predicate can choose its backing
@@ -944,6 +947,7 @@ fn prepare_selection_for_page_skipping(
                 page_index,
                 num_columns,
                 total_rows,
+                column_chunks,
             );
             plan_builder
                 .with_row_selection_policy(RowSelectionPolicy::Mask)
@@ -955,23 +959,30 @@ fn prepare_selection_for_page_skipping(
     }
 }
 
-/// Computes row ranges for which every projected column has page data loaded.
+/// Computes row ranges for which every projected column has page data loaded, or its decoded
+/// batches at hand.
 fn loaded_row_ranges_for_projection(
     selection: Option<&RowSelection>,
     projection_mask: &ProjectionMask,
     page_index: Option<RowGroupPageIndex>,
     num_columns: usize,
     total_rows: usize,
+    column_chunks: &[Option<Arc<ColumnChunkData>>],
 ) -> Option<LoadedRowRanges> {
     let selection = selection?;
-    let page_index = page_index?;
 
     (0..num_columns)
-        .into_iter()
+        .filter(|&leaf_idx| projection_mask.leaf_included(leaf_idx))
         .filter_map(|leaf_idx| {
-            let column_metadata = page_index.offset_index(leaf_idx)?;
-            let pages = column_metadata.page_locations();
-            (projection_mask.leaf_included(leaf_idx) && !pages.is_empty()).then(|| {
+            let chunk = column_chunks.get(leaf_idx).and_then(Option::as_deref);
+            if let Some(ColumnChunkData::Decoded(batches)) = chunk {
+                return Some(batches.held_rows(total_rows));
+            }
+            let pages = page_index
+                .as_ref()?
+                .offset_index(leaf_idx)?
+                .page_locations();
+            (!pages.is_empty()).then(|| {
                 RowSelection::from_consecutive_ranges(
                     selection
                         .row_ranges_for_selected_pages(pages, total_rows)
@@ -1035,6 +1046,7 @@ mod tests {
             Some(page_index),
             2,
             12,
+            &[],
         )
         .unwrap();
 
@@ -1046,8 +1058,14 @@ mod tests {
         let policy = RowSelectionPolicy::Auto { threshold: 4 };
         let plan_builder = ReadPlanBuilder::new(4).with_row_selection_policy(policy);
 
-        let prepared =
-            prepare_selection_for_page_skipping(plan_builder, &ProjectionMask::all(), None, 1, 12);
+        let prepared = prepare_selection_for_page_skipping(
+            plan_builder,
+            &ProjectionMask::all(),
+            None,
+            1,
+            12,
+            &[],
+        );
         assert_eq!(prepared.row_selection_policy(), &policy);
         assert!(prepared.selection().is_none());
 
@@ -1120,6 +1138,7 @@ mod tests {
             Some(page_index),
             1,
             12,
+            &[],
         );
 
         assert_eq!(prepared.row_selection_policy(), &RowSelectionPolicy::Mask);
