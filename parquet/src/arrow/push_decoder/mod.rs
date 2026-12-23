@@ -3074,6 +3074,7 @@ mod test {
     /// A second decode of a compressed file takes every page from the cache the first filled,
     /// and decodes the same rows.
     #[test]
+    #[cfg_attr(miri, ignore)] // Zstd calls native C functions unsupported by Miri
     fn test_decoder_page_cache() {
         let mut output = Vec::new();
         let props = WriterProperties::builder()
