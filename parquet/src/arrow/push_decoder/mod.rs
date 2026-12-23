@@ -3317,7 +3317,8 @@ mod test {
     }
 
     /// Columns inside lists and nullable structs need their levels, so they are decoded as
-    /// without a cache. Flat columns, and those of structs that cannot be null, come from it.
+    /// without a cache. Flat columns, and those of structs that cannot be null, come from it, but
+    /// only the bytes of the columns of the root are not requested.
     #[test]
     fn test_decoder_keeps_no_batches_of_nested_columns() {
         use arrow_array::types::Int32Type;
@@ -3419,8 +3420,8 @@ mod test {
                 expected,
                 "{pass}"
             );
-            // All five leaves, then the one in the list and the one in the nullable struct.
-            assert_eq!(requested, if pass == 0 { 5 } else { 2 }, "{pass}");
+            // All five leaves, then those in the list and the structs.
+            assert_eq!(requested, if pass == 0 { 5 } else { 3 }, "{pass}");
         }
         let columns = kept
             .0
