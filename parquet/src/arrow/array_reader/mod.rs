@@ -72,6 +72,7 @@ pub use map_array::MapArrayReader;
 pub use null_array::NullArrayReader;
 pub use primitive_array::PrimitiveArrayReader;
 pub use row_group_cache::RowGroupCache;
+pub(crate) use shared_array_reader::SharedArrayReader;
 pub use struct_array::StructArrayReader;
 
 /// Reads Parquet data into Arrow Arrays.
@@ -154,6 +155,17 @@ pub trait ArrayReader: Send {
     }
 }
 
+/// Where the decoded batches of a column of a row group come from.
+#[derive(Debug)]
+pub struct SharedBatches {
+    /// The batches.
+    pub cache: Arc<dyn ArrayCache>,
+    /// The position of the row group in the file.
+    pub row_group: usize,
+    /// Whether the batches are all there is to read, as the column's pages were not fetched.
+    pub complete: bool,
+}
+
 /// Interface for reading data pages from the columns of one or more RowGroups.
 pub trait RowGroups {
     /// Get the number of rows in this collection
@@ -171,9 +183,8 @@ pub trait RowGroups {
     /// Returns the parquet metadata
     fn metadata(&self) -> &ParquetMetaData;
 
-    /// The decoded batches of the file and the position of the row group in it, if the caller
-    /// keeps them and every page of column `i` can be read.
-    fn array_cache(&self, _i: usize) -> Option<(Arc<dyn ArrayCache>, usize)> {
+    /// Where decoded batches of column `i` come from, if the caller keeps any.
+    fn array_cache(&self, _i: usize) -> Option<SharedBatches> {
         None
     }
 }

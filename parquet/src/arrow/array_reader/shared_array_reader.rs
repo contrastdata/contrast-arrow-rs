@@ -23,8 +23,9 @@ use arrow_array::{Array, ArrayRef, BooleanArray, new_empty_array};
 use arrow_buffer::BooleanBufferBuilder;
 use arrow_schema::DataType as ArrowType;
 
-use crate::arrow::array_reader::ArrayReader;
-use crate::errors::Result;
+use crate::arrow::array_reader::{ArrayReader, SharedBatches};
+use crate::arrow::schema::ParquetField;
+use crate::errors::{ParquetError, Result};
 use crate::file::page_cache::{ArrayCache, BatchKey};
 
 /// Reads the rows of a leaf column from the decoded batches that an [`ArrayCache`] has, and
@@ -101,17 +102,16 @@ impl SharedArrayReader {
 
     pub(crate) fn new(
         inner: Box<dyn ArrayReader>,
-        cache: Arc<dyn ArrayCache>,
-        row_group: usize,
+        shared: SharedBatches,
         column: usize,
         rows: usize,
         batch_size: usize,
     ) -> Self {
         Self {
             inner,
-            cache,
+            cache: shared.cache,
             key: BatchKey {
-                row_group,
+                row_group: shared.row_group,
                 column,
                 batch_size: batch_size.max(1),
                 batch: 0,
@@ -269,6 +269,58 @@ impl ArrayReader for SharedArrayReader {
     }
 }
 
+/// The reader of a column whose pages were not fetched, as the batches of every row that is read
+/// were at hand. It fails if it is read after all.
+pub(crate) struct UnreadArrayReader {
+    data_type: ArrowType,
+    max_def_level: i16,
+}
+
+impl UnreadArrayReader {
+    pub(crate) fn new(field: &ParquetField) -> Self {
+        Self {
+            data_type: field.arrow_type.clone(),
+            max_def_level: field.def_level,
+        }
+    }
+}
+
+impl ArrayReader for UnreadArrayReader {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn get_data_type(&self) -> &ArrowType {
+        &self.data_type
+    }
+
+    fn read_records(&mut self, _batch_size: usize) -> Result<usize> {
+        Err(general_err!(
+            "Internal Error: read rows of a column that is neither decoded nor fetched"
+        ))
+    }
+
+    fn consume_batch(&mut self) -> Result<ArrayRef> {
+        Ok(new_empty_array(&self.data_type))
+    }
+
+    fn skip_records(&mut self, num_records: usize) -> Result<usize> {
+        Ok(num_records)
+    }
+
+    fn get_def_levels(&self) -> Option<&[i16]> {
+        None
+    }
+
+    fn get_rep_levels(&self) -> Option<&[i16]> {
+        None
+    }
+
+    fn max_def_level(&self) -> i16 {
+        self.max_def_level
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -353,8 +405,12 @@ mod tests {
             read: vec![],
             decoded: Arc::clone(&decoded),
         });
-        let cache = Arc::clone(cache) as Arc<dyn ArrayCache>;
-        let reader = SharedArrayReader::new(inner, cache, 0, 0, rows as usize, 10);
+        let shared = SharedBatches {
+            cache: Arc::clone(cache) as _,
+            row_group: 0,
+            complete: false,
+        };
+        let reader = SharedArrayReader::new(inner, shared, 0, rows as usize, 10);
         (reader, decoded)
     }
 

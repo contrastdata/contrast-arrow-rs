@@ -18,11 +18,15 @@
 //! [`DataRequest`] tracks and holds data needed to construct InMemoryRowGroups
 
 use crate::arrow::ProjectionMask;
+use crate::arrow::array_reader::SharedArrayReader;
 use crate::arrow::arrow_reader::RowSelection;
-use crate::arrow::in_memory_row_group::{ColumnChunkData, FetchRanges, InMemoryRowGroup};
+use crate::arrow::in_memory_row_group::{
+    ColumnChunkData, DecodedBatches, FetchRanges, InMemoryRowGroup,
+};
+use crate::arrow::schema::{ParquetField, ParquetFieldType};
 use crate::errors::ParquetError;
 use crate::file::metadata::ParquetMetaData;
-use crate::file::page_cache::PageCache;
+use crate::file::page_cache::{ArrayCache, BatchKey, PageCache};
 use crate::file::reader::ChunkReader;
 use crate::util::push_buffers::PushBuffers;
 use bytes::Bytes;
@@ -143,6 +147,8 @@ pub(super) struct DataRequestBuilder<'a> {
     cache_projection: Option<&'a ProjectionMask>,
     /// Any previously read column chunks
     column_chunks: Option<Vec<Option<Arc<ColumnChunkData>>>>,
+    /// The decoded batches of the file, if the caller keeps them, and the file's fields.
+    arrays: Option<(Arc<dyn ArrayCache>, &'a ParquetField)>,
 }
 
 impl<'a> DataRequestBuilder<'a> {
@@ -162,6 +168,63 @@ impl<'a> DataRequestBuilder<'a> {
             selection: None,
             cache_projection: None,
             column_chunks: None,
+            arrays: None,
+        }
+    }
+
+    /// Do not request the columns whose decoded batches `page_cache` keeps.
+    pub(super) fn with_page_cache(
+        mut self,
+        page_cache: Option<&Arc<dyn PageCache>>,
+        fields: Option<&'a ParquetField>,
+    ) -> Self {
+        self.arrays = page_cache.and_then(|cache| cache.arrays()).zip(fields);
+        self
+    }
+
+    /// Takes the columns of which every row to read is in a decoded batch.
+    fn take_decoded(&self, column_chunks: &mut [Option<Arc<ColumnChunkData>>]) {
+        let Some((arrays, root)) = &self.arrays else {
+            return;
+        };
+        // As for the readers: no level of a flat column of such a root is asked for.
+        let ParquetFieldType::Group { children } = &root.field_type else {
+            return;
+        };
+        if root.def_level != 0 || root.rep_level != 0 || root.nullable || self.batch_size == 0 {
+            return;
+        }
+        let rows = match self.selection {
+            Some(selection) => selection.selected_span(),
+            None => Some(0..self.row_count),
+        };
+        let Some(rows) = rows.filter(|rows| !rows.is_empty() && rows.end <= self.row_count) else {
+            return;
+        };
+        for field in children {
+            let ParquetFieldType::Primitive { col_idx, .. } = field.field_type else {
+                continue;
+            };
+            if !self.projection.leaf_included(col_idx)
+                || column_chunks[col_idx].is_some()
+                || !SharedArrayReader::supports(&field.arrow_type)
+            {
+                continue;
+            }
+            let first = BatchKey {
+                row_group: self.row_group_idx,
+                column: col_idx,
+                batch_size: self.batch_size,
+                batch: 0,
+            };
+            column_chunks[col_idx] = DecodedBatches::find(
+                arrays.as_ref(),
+                first,
+                &field.arrow_type,
+                rows.clone(),
+                self.row_count,
+            )
+            .map(|batches| Arc::new(ColumnChunkData::Decoded(Arc::new(batches))));
         }
     }
 
@@ -189,7 +252,14 @@ impl<'a> DataRequestBuilder<'a> {
         self
     }
 
-    pub(crate) fn build(self) -> DataRequest {
+    pub(crate) fn build(mut self) -> DataRequest {
+        // If no previously read column chunks are provided, create a new location to hold them
+        let mut column_chunks = self.column_chunks.take().unwrap_or_else(|| {
+            let row_group = self.parquet_metadata.row_group(self.row_group_idx);
+            vec![None; row_group.columns().len()]
+        });
+        self.take_decoded(&mut column_chunks);
+
         let Self {
             row_group_idx,
             row_count,
@@ -198,14 +268,9 @@ impl<'a> DataRequestBuilder<'a> {
             projection,
             selection,
             cache_projection,
-            column_chunks,
+            column_chunks: _,
+            arrays: _,
         } = self;
-
-        let row_group_meta_data = parquet_metadata.row_group(row_group_idx);
-
-        // If no previously read column chunks are provided, create a new location to hold them
-        let column_chunks =
-            column_chunks.unwrap_or_else(|| vec![None; row_group_meta_data.columns().len()]);
 
         let page_index = if parquet_metadata
             .page_index()

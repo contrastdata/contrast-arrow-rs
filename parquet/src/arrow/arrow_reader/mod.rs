@@ -30,7 +30,7 @@ pub use selection::{
 use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
 
-pub use crate::arrow::array_reader::RowGroups;
+pub use crate::arrow::array_reader::{RowGroups, SharedBatches};
 use crate::arrow::array_reader::{ArrayReader, ArrayReaderBuilder};
 use crate::arrow::schema::{
     ParquetField, parquet_to_arrow_schema_and_fields, virtual_type::is_virtual_column,

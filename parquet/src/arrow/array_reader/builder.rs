@@ -28,7 +28,7 @@ use crate::arrow::array_reader::fixed_len_byte_array::make_fixed_len_byte_array_
 use crate::arrow::array_reader::row_group_cache::RowGroupCache;
 use crate::arrow::array_reader::row_group_index::RowGroupIndexReader;
 use crate::arrow::array_reader::row_number::RowNumberReader;
-use crate::arrow::array_reader::shared_array_reader::SharedArrayReader;
+use crate::arrow::array_reader::shared_array_reader::{SharedArrayReader, UnreadArrayReader};
 use crate::arrow::array_reader::{
     ArrayReader, FixedSizeListArrayReader, ListArrayReader, ListViewArrayReader, MapArrayReader,
     NullArrayReader, PrimitiveArrayReader, RowGroups, StructArrayReader,
@@ -212,18 +212,26 @@ impl<'a> ArrayReaderBuilder<'a> {
     fn build_reader(&self, args: ReaderArgs<'_>) -> Result<Option<Box<dyn ArrayReader>>> {
         match args.field.field_type {
             ParquetFieldType::Primitive { col_idx, .. } => {
-                let Some(reader) = self.build_primitive_reader(args)? else {
+                if !args.mask.leaf_included(col_idx) {
                     return Ok(None);
+                }
+                let shared = self
+                    .row_groups
+                    .array_cache(col_idx)
+                    .filter(|shared| shared.complete || args.levels_unread);
+                let reader = if shared.as_ref().is_some_and(|shared| shared.complete) {
+                    Box::new(UnreadArrayReader::new(args.field)) as Box<dyn ArrayReader>
+                } else {
+                    let Some(reader) = self.build_primitive_reader(args)? else {
+                        return Ok(None);
+                    };
+                    reader
                 };
-                let reader = match self.row_groups.array_cache(col_idx) {
-                    Some((cache, row_group))
-                        if args.levels_unread
-                            && SharedArrayReader::supports(reader.get_data_type()) =>
-                    {
+                let reader = match shared {
+                    Some(shared) if SharedArrayReader::supports(reader.get_data_type()) => {
                         Box::new(SharedArrayReader::new(
                             reader,
-                            cache,
-                            row_group,
+                            shared,
                             col_idx,
                             self.num_rows(),
                             self.batch_size,

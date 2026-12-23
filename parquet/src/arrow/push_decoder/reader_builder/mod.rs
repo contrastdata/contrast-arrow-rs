@@ -524,6 +524,7 @@ impl RowGroupReaderBuilder {
                 // complete batch from the retained sparse column data.
                 .with_cache_projection(fetch.cache_projection)
                 .with_column_chunks(column_chunks)
+                .with_page_cache(self.page_cache.as_ref(), self.fields.as_deref())
                 .build();
 
                 let row_group_info = RowGroupInfo {
@@ -693,6 +694,7 @@ impl RowGroupReaderBuilder {
                 )
                 .with_selection(plan_builder.selection())
                 .with_column_chunks(column_chunks)
+                .with_page_cache(self.page_cache.as_ref(), self.fields.as_deref())
                 .with_cache_projection(fetch.cache_projection)
                 .build();
 

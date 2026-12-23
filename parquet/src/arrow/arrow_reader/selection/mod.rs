@@ -607,6 +607,30 @@ impl RowSelection {
         }
     }
 
+    /// The rows from the first selected one to the last, or `None` if none is.
+    pub(crate) fn selected_span(&self) -> Option<Range<usize>> {
+        match &self.inner {
+            RowSelectionInner::Selectors(selectors) => {
+                let mut position = 0;
+                let mut span: Option<Range<usize>> = None;
+                for selector in selectors.iter() {
+                    let end = position + selector.row_count;
+                    if !selector.skip && selector.row_count > 0 {
+                        span = Some(span.map_or(position, |span| span.start)..end);
+                    }
+                    position = end;
+                }
+                span
+            }
+            RowSelectionInner::Mask(selection) => {
+                let mask = selection.mask();
+                let first = mask.set_indices().next()?;
+                let last = (first..mask.len()).rev().find(|&row| mask.value(row))?;
+                Some(first..last + 1)
+            }
+        }
+    }
+
     /// Trims this [`RowSelection`] removing any trailing skips
     pub(crate) fn trim(self) -> Self {
         match self.inner {

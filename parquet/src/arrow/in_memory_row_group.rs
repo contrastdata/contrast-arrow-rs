@@ -16,15 +16,17 @@
 // under the License.
 
 use crate::arrow::ProjectionMask;
-use crate::arrow::array_reader::RowGroups;
+use crate::arrow::array_reader::{RowGroups, SharedBatches};
 use crate::arrow::arrow_reader::RowSelection;
 use crate::column::page::{PageIterator, PageReader};
 use crate::errors::ParquetError;
 use crate::file::metadata::page_index::RowGroupPageIndex;
 use crate::file::metadata::{ParquetMetaData, RowGroupMetaData};
-use crate::file::page_cache::{ArrayCache, PageCache};
+use crate::file::page_cache::{ArrayCache, BatchKey, PageCache};
 use crate::file::page_index::offset_index::PageLocation;
 use crate::file::reader::{ChunkReader, Length, SerializedPageReader};
+use arrow_array::{Array, ArrayRef};
+use arrow_schema::DataType;
 use bytes::{Buf, Bytes};
 use std::ops::Range;
 use std::sync::Arc;
@@ -304,13 +306,18 @@ impl RowGroups for InMemoryRowGroup<'_> {
         self.row_count
     }
 
-    fn array_cache(&self, i: usize) -> Option<(Arc<dyn ArrayCache>, usize)> {
-        // A sparse chunk lacks the pages that a selection leaves out, which a whole batch may need.
-        let Some(ColumnChunkData::Dense { .. }) = self.column_chunks[i].as_deref() else {
-            return None;
+    fn array_cache(&self, i: usize) -> Option<SharedBatches> {
+        let (cache, complete) = match self.column_chunks[i].as_deref()? {
+            ColumnChunkData::Decoded(batches) => (Arc::clone(batches) as _, true),
+            ColumnChunkData::Dense { .. } => (self.page_cache.as_ref()?.arrays()?, false),
+            // It lacks the pages that a selection leaves out, which a whole batch may need.
+            ColumnChunkData::Sparse { .. } => return None,
         };
-        let arrays = self.page_cache.as_ref()?.arrays()?;
-        Some((arrays, self.row_group_idx))
+        Some(SharedBatches {
+            cache,
+            row_group: self.row_group_idx,
+            complete,
+        })
     }
 
     /// Return chunks for column i
@@ -376,6 +383,58 @@ pub(crate) enum ColumnChunkData {
     },
     /// Full column chunk and the offset within the original file
     Dense { offset: usize, data: Bytes },
+    /// The decoded batches of every row that is read, in place of the column chunk's bytes.
+    Decoded(Arc<DecodedBatches>),
+}
+
+/// Consecutive batches of a column of a row group, held so that the cache they come from cannot
+/// drop one before it is read.
+#[derive(Debug)]
+pub(crate) struct DecodedBatches {
+    /// The key of the first batch.
+    first: BatchKey,
+    batches: Vec<ArrayRef>,
+}
+
+impl DecodedBatches {
+    /// The batches that hold `rows` of a row group of `row_count` rows, if `cache` has them all,
+    /// each of `data_type`. `first` is the key of the row group's first batch in the column.
+    pub(crate) fn find(
+        cache: &dyn ArrayCache,
+        first: BatchKey,
+        data_type: &DataType,
+        rows: Range<usize>,
+        row_count: usize,
+    ) -> Option<Self> {
+        let size = first.batch_size;
+        let batches = rows.start / size..rows.end.div_ceil(size);
+        let first = BatchKey {
+            batch: batches.start,
+            ..first
+        };
+        let batches = batches
+            .map(|batch| {
+                let length = size.min(row_count - batch * size);
+                cache
+                    .get(&BatchKey { batch, ..first })
+                    .filter(|array| array.len() == length && array.data_type() == data_type)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self { first, batches })
+    }
+}
+
+impl ArrayCache for DecodedBatches {
+    fn get(&self, key: &BatchKey) -> Option<ArrayRef> {
+        let index = key.batch.checked_sub(self.first.batch)?;
+        let same_column = BatchKey {
+            batch: self.first.batch,
+            ..*key
+        } == self.first;
+        self.batches.get(index).filter(|_| same_column).cloned()
+    }
+
+    fn offer(&self, _key: &BatchKey, _batch: &ArrayRef) {}
 }
 
 impl ColumnChunkData {
@@ -396,6 +455,9 @@ impl ColumnChunkData {
                 let start = start as usize - *offset;
                 Ok(data.slice(start..))
             }
+            ColumnChunkData::Decoded(_) => Err(general_err!(
+                "Internal Error: the bytes of a decoded column chunk were not fetched"
+            )),
         }
     }
 }
@@ -406,6 +468,7 @@ impl Length for ColumnChunkData {
         match &self {
             ColumnChunkData::Sparse { length, .. } => *length as u64,
             ColumnChunkData::Dense { data, .. } => data.len() as u64,
+            ColumnChunkData::Decoded(_) => 0,
         }
     }
 }
