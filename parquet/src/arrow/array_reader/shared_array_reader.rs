@@ -277,7 +277,7 @@ mod tests {
     use arrow_array::Int32Array;
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int32Type;
-    use rand::{Rng, SeedableRng, rngs::StdRng};
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
 
     use super::*;
 
