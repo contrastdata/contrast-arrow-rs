@@ -313,6 +313,18 @@ pub struct ByteViewArrayDecoderPlain {
 }
 
 impl ByteViewArrayDecoderPlain {
+    // Keep the four length bytes and the payload, clearing the rest of an inline
+    // view. Precompute the masks to avoid a variable 128-bit shift per value.
+    const INLINE_MASKS: [u128; MAX_INLINE_VIEW_LEN as usize + 1] = {
+        let mut masks = [0; MAX_INLINE_VIEW_LEN as usize + 1];
+        let mut len = 0;
+        while len < masks.len() {
+            masks[len] = u128::MAX >> (8 * (MAX_INLINE_VIEW_LEN as usize - len));
+            len += 1;
+        }
+        masks
+    };
+
     pub fn new(
         buf: Bytes,
         num_levels: usize,
@@ -415,11 +427,25 @@ impl ByteViewArrayDecoderPlain {
                 }
             }
 
-            let view = make_view(
-                unsafe { buf.get_unchecked(start_offset..end_offset) },
-                block_id,
-                start_offset as u32,
-            );
+            let view = if len > MAX_INLINE_VIEW_LEN {
+                ByteView::new(len, &buf[start_offset..start_offset + 4])
+                    .with_buffer_index(block_id)
+                    .with_offset(start_offset as u32)
+                    .as_u128()
+            } else if len == 0 {
+                0
+            } else if let Some(word) = buf[start_offset - 4..].first_chunk::<16>() {
+                // PLAIN stores the same little-endian length and payload as
+                // an inline view. Clear any bytes read from following values.
+                u128::from_le_bytes(*word) & Self::INLINE_MASKS[len as usize]
+            } else {
+                // At the end of the page there may be fewer than 16 bytes left.
+                make_view(
+                    &buf[start_offset..end_offset],
+                    block_id,
+                    start_offset as u32,
+                )
+            };
             // Safety: views_ptr is valid for writes, and we have reserved enough space.
             unsafe {
                 views_ptr.add(i).write(view);
@@ -895,6 +921,59 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn plain_views_match_builder_at_every_inline_length() {
+        for len in 0..=13 {
+            let mut data = vec![0xff]; // The page need not start at an aligned address.
+            let mut expected = Vec::new();
+            // The first value has more bytes after it. The last ends at the page boundary.
+            for size in [len, 13, 1, 0, 12, 13, 127, 128, 257, len] {
+                let bytes = vec![b'x'; size];
+                data.extend_from_slice(&(size as u32).to_le_bytes());
+                expected.push(make_view(&bytes, 1, (data.len() - 1) as u32));
+                data.extend_from_slice(&bytes);
+            }
+            let page = Bytes::from(data).slice(1..);
+            for validate in [true, false] {
+                let mut decoder =
+                    ByteViewArrayDecoderPlain::new(page.clone(), expected.len(), None, validate);
+                let mut out = ViewBuffer::with_capacity(0);
+                out.append_block(Buffer::from(b"other".as_slice()));
+                assert_eq!(decoder.read(&mut out, 1).unwrap(), 1);
+                assert_eq!(decoder.skip(2).unwrap(), 2);
+                assert_eq!(
+                    decoder.read(&mut out, usize::MAX).unwrap(),
+                    expected.len() - 3
+                );
+                assert_eq!(out.views[0], expected[0]);
+                assert_eq!(out.views[1..], expected[3..]);
+                assert_eq!(out.buffers.len(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn plain_view_reads_preserve_validation() {
+        // There are enough bytes for a view but not the declared value.
+        let mut data = vec![0; 16];
+        data[0] = 13;
+        let mut decoder = ByteViewArrayDecoderPlain::new(data.into(), 1, None, false);
+        let mut out = ViewBuffer::with_capacity(0);
+        assert!(matches!(
+            decoder.read(&mut out, 1),
+            Err(ParquetError::EOF(_))
+        ));
+
+        let page = Bytes::from_static(b"\x01\0\0\0\xff\x08\0\0\0abcdefgh");
+        let mut strings = ByteViewArrayDecoderPlain::new(page.clone(), 2, None, true);
+        assert!(strings.read(&mut out, 1).is_err());
+
+        let mut binary = ByteViewArrayDecoderPlain::new(page, 2, None, false);
+        let mut out = ViewBuffer::with_capacity(0);
+        assert_eq!(binary.read(&mut out, 1).unwrap(), 1);
+        assert_eq!(out.views, [make_view(&[0xff], 0, 4)]);
     }
 
     #[test]
