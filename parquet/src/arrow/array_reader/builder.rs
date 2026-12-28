@@ -28,6 +28,7 @@ use crate::arrow::array_reader::fixed_len_byte_array::make_fixed_len_byte_array_
 use crate::arrow::array_reader::row_group_cache::RowGroupCache;
 use crate::arrow::array_reader::row_group_index::RowGroupIndexReader;
 use crate::arrow::array_reader::row_number::RowNumberReader;
+use crate::arrow::array_reader::shared_array_reader::{SharedArrayReader, UnreadArrayReader};
 use crate::arrow::array_reader::{
     ArrayReader, FixedSizeListArrayReader, ListArrayReader, ListViewArrayReader, MapArrayReader,
     NullArrayReader, PrimitiveArrayReader, RowGroups, StructArrayReader,
@@ -117,6 +118,9 @@ struct ReaderArgs<'a> {
     /// into leaf readers so they emit compact child arrays. `None` at the top
     /// level (no enclosing list/map), which disables selective padding.
     padding_threshold: Option<i16>,
+    /// Whether no enclosing reader asks for the levels of the field, as for the
+    /// columns of the root.
+    levels_unread: bool,
 }
 
 impl<'a> ReaderArgs<'a> {
@@ -134,6 +138,8 @@ impl<'a> ReaderArgs<'a> {
     fn with_padding_threshold(self, padding_threshold: Option<i16>) -> Self {
         Self {
             padding_threshold,
+            // A list or map assembles its rows from the levels of its children.
+            levels_unread: false,
             ..self
         }
     }
@@ -188,6 +194,7 @@ impl<'a> ArrayReaderBuilder<'a> {
                     field,
                     mask,
                     padding_threshold: None,
+                    levels_unread: false,
                 })
                 .transpose()
             })
@@ -205,8 +212,32 @@ impl<'a> ArrayReaderBuilder<'a> {
     fn build_reader(&self, args: ReaderArgs<'_>) -> Result<Option<Box<dyn ArrayReader>>> {
         match args.field.field_type {
             ParquetFieldType::Primitive { col_idx, .. } => {
-                let Some(reader) = self.build_primitive_reader(args)? else {
+                if !args.mask.leaf_included(col_idx) {
                     return Ok(None);
+                }
+                let shared = self
+                    .row_groups
+                    .array_cache(col_idx)
+                    .filter(|shared| shared.complete || args.levels_unread);
+                let reader = if shared.as_ref().is_some_and(|shared| shared.complete) {
+                    Box::new(UnreadArrayReader::new(args.field)) as Box<dyn ArrayReader>
+                } else {
+                    let Some(reader) = self.build_primitive_reader(args)? else {
+                        return Ok(None);
+                    };
+                    reader
+                };
+                let reader = match shared {
+                    Some(shared) if SharedArrayReader::supports(reader.get_data_type()) => {
+                        Box::new(SharedArrayReader::new(
+                            reader,
+                            shared,
+                            col_idx,
+                            self.num_rows(),
+                            self.batch_size,
+                        ))
+                    }
+                    _ => reader,
                 };
                 let Some(cache_options) = self.cache_options.as_ref() else {
                     return Ok(Some(reader));
@@ -591,8 +622,13 @@ impl<'a> ArrayReaderBuilder<'a> {
         let mut readers = Vec::with_capacity(children.len());
         let mut builder = SchemaBuilder::with_capacity(children.len());
 
+        // A struct that cannot be null, at the root, takes its rows from its children alone.
+        let child_args = ReaderArgs {
+            levels_unread: field.def_level == 0 && field.rep_level == 0 && !field.nullable,
+            ..args
+        };
         for (arrow, parquet) in arrow_fields.iter().zip(children) {
-            if let Some(reader) = self.build_reader(args.with_field(parquet))? {
+            if let Some(reader) = self.build_reader(child_args.with_field(parquet))? {
                 // Need to retrieve underlying data type to handle projection
                 let child_type = reader.get_data_type().clone();
                 builder.push(arrow.as_ref().clone().with_data_type(child_type));

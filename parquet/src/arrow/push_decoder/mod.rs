@@ -1035,7 +1035,9 @@ impl ParquetDecoderState {
 mod test {
     use super::*;
     use crate::DecodeResult;
-    use crate::arrow::arrow_reader::{ArrowPredicateFn, RowFilter, RowSelection, RowSelector};
+    use crate::arrow::arrow_reader::{
+        ArrowPredicateFn, RowFilter, RowSelection, RowSelectionPolicy, RowSelector,
+    };
     use crate::arrow::push_decoder::reader_builder::column_chunk_range;
     use crate::arrow::push_decoder::{
         ParquetPushDecoder, ParquetPushDecoderBuilder, RowGroupSelection,
@@ -1048,7 +1050,7 @@ mod test {
     use arrow::compute::kernels::cmp::{gt, lt};
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int64Type;
-    use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringViewArray};
+    use arrow_array::{ArrayRef, BooleanArray, Int64Array, RecordBatch, StringViewArray};
     use arrow_buffer::BooleanBuffer;
     use arrow_select::concat::concat_batches;
     use bytes::Bytes;
@@ -3137,6 +3139,306 @@ mod test {
         assert_eq!(cache.offers.load(Relaxed), offered);
         assert_eq!(decode(true), *TEST_BATCH);
         assert_eq!(cache.offers.load(Relaxed), offered);
+    }
+
+    /// Decoded batches by their key, and nothing of the pages.
+    #[derive(Debug, Default)]
+    struct KeptBatches(
+        std::sync::Mutex<
+            std::collections::HashMap<crate::file::page_cache::BatchKey, arrow_array::ArrayRef>,
+        >,
+    );
+
+    impl crate::file::page_cache::ArrayCache for KeptBatches {
+        fn get(&self, key: &crate::file::page_cache::BatchKey) -> Option<ArrayRef> {
+            self.0.lock().unwrap().get(key).cloned()
+        }
+
+        fn offer(&self, key: &crate::file::page_cache::BatchKey, batch: &ArrayRef) {
+            self.0.lock().unwrap().insert(*key, Arc::clone(batch));
+        }
+    }
+
+    #[derive(Debug)]
+    struct BatchesOnly(Arc<KeptBatches>);
+
+    impl crate::file::page_cache::PageCache for BatchesOnly {
+        fn get(&self, _offset: u64) -> Option<Bytes> {
+            None
+        }
+
+        fn offer(&self, _offset: u64, _page: &Bytes) {}
+
+        fn arrays(&self) -> Option<Arc<dyn crate::file::page_cache::ArrayCache>> {
+            Some(Arc::clone(&self.0) as _)
+        }
+    }
+
+    /// A column whose batches are all kept is decoded without its bytes, under any selection,
+    /// and one that lacks a batch is fetched as before.
+    #[test]
+    fn test_decoder_requests_no_bytes_of_kept_batches() {
+        let kept = Arc::new(KeptBatches::default());
+        // The rows of "a" that a predicate keeps, the policy, and the rows selected at first.
+        let decode = |predicate: Option<fn(i64) -> bool>,
+                      policy: RowSelectionPolicy,
+                      selected: Option<Vec<RowSelector>>| {
+            let mut builder =
+                ParquetPushDecoderBuilder::try_new_decoder(test_file_parquet_metadata())
+                    .unwrap()
+                    .with_batch_size(32)
+                    .with_row_selection_policy(policy)
+                    .with_page_cache(Some(Arc::new(BatchesOnly(Arc::clone(&kept))) as _));
+            if let Some(selected) = selected {
+                builder = builder.with_row_selection(RowSelection::from(selected));
+            }
+            if let Some(predicate) = predicate {
+                let schema = builder.metadata().file_metadata().schema_descr_ptr();
+                let filter = ArrowPredicateFn::new(
+                    ProjectionMask::columns(&schema, ["a"]),
+                    move |batch: RecordBatch| {
+                        let a = batch.column(0).as_primitive::<Int64Type>();
+                        Ok(a.iter().map(|a| a.map(predicate)).collect())
+                    },
+                );
+                builder = builder.with_row_filter(RowFilter::new(vec![Box::new(filter)]));
+            }
+            let mut decoder = builder.build().unwrap();
+            let (mut batches, mut requested) = (vec![], vec![]);
+            loop {
+                match decoder.try_decode().unwrap() {
+                    DecodeResult::Data(batch) => batches.push(batch),
+                    DecodeResult::Finished => break,
+                    DecodeResult::NeedsData(ranges) => {
+                        requested.extend(ranges.clone());
+                        push_ranges_to_decoder(&mut decoder, ranges);
+                    }
+                }
+            }
+            let rows = concat_batches(&TEST_BATCH.schema(), &batches).unwrap();
+            (rows, requested)
+        };
+        let policies = [
+            RowSelectionPolicy::Mask,
+            RowSelectionPolicy::Selectors,
+            RowSelectionPolicy::default(),
+        ];
+
+        let (rows, requested) = decode(None, policies[2], None);
+        assert_eq!(rows, *TEST_BATCH);
+        // 3 columns x 2 row groups.
+        assert_eq!(requested.len(), 6);
+        // 200 rows are 7 batches of at most 32.
+        assert_eq!(kept.0.lock().unwrap().len(), 3 * 2 * 7);
+
+        let (rows, requested) = decode(None, policies[2], None);
+        assert_eq!(rows, *TEST_BATCH);
+        assert_eq!(requested, vec![]);
+
+        let predicates: [fn(i64) -> bool; 4] = [
+            |a| a % 3 == 0,
+            |a| (70..75).contains(&a) || a == 130 || a == 399,
+            |a| a == 0,
+            |a| a < 0,
+        ];
+        for policy in policies {
+            for predicate in predicates {
+                let expected = TEST_BATCH
+                    .column(0)
+                    .as_primitive::<Int64Type>()
+                    .iter()
+                    .map(|a| a.map(predicate))
+                    .collect::<BooleanArray>();
+                let expected =
+                    arrow_select::filter::filter_record_batch(&TEST_BATCH, &expected).unwrap();
+                let (rows, requested) = decode(Some(predicate), policy, None);
+                assert_eq!(rows, expected, "{policy:?}");
+                assert_eq!(requested, vec![], "{policy:?}");
+            }
+            let selected = vec![
+                RowSelector::skip(90),
+                RowSelector::select(3),
+                RowSelector::skip(40),
+                RowSelector::select(1),
+                RowSelector::skip(266),
+            ];
+            let (rows, requested) = decode(None, policy, Some(selected));
+            let expected = [TEST_BATCH.slice(90, 3), TEST_BATCH.slice(133, 1)];
+            let expected = concat_batches(&TEST_BATCH.schema(), &expected).unwrap();
+            assert_eq!(rows, expected, "{policy:?}");
+            assert_eq!(requested, vec![], "{policy:?}");
+        }
+
+        // The batches without a selected row need not be there, whether or not rows between
+        // selected ones are read and then dropped.
+        let all = kept.0.lock().unwrap().clone();
+        for policy in policies {
+            for predicate in predicates {
+                let selected = |key: &crate::file::page_cache::BatchKey| {
+                    let start = key.row_group * 200 + key.batch * 32;
+                    let end = (start + 32).min((key.row_group + 1) * 200);
+                    // The predicate itself reads every row of "a".
+                    key.column == 0 || (start..end).any(|a| predicate(a as i64))
+                };
+                *kept.0.lock().unwrap() = all
+                    .iter()
+                    .filter(|(key, _)| selected(key))
+                    .map(|(key, batch)| (*key, Arc::clone(batch)))
+                    .collect();
+                let expected = TEST_BATCH
+                    .column(0)
+                    .as_primitive::<Int64Type>()
+                    .iter()
+                    .map(|a| a.map(predicate))
+                    .collect::<BooleanArray>();
+                let expected =
+                    arrow_select::filter::filter_record_batch(&TEST_BATCH, &expected).unwrap();
+                let (rows, requested) = decode(Some(predicate), policy, None);
+                assert_eq!(rows, expected, "{policy:?}");
+                assert_eq!(requested, vec![], "{policy:?}");
+            }
+        }
+        *kept.0.lock().unwrap() = all;
+
+        // Without one of its batches a column is fetched, alone, and offers that batch again.
+        let key = crate::file::page_cache::BatchKey {
+            row_group: 1,
+            column: 1,
+            batch_size: 32,
+            batch: 3,
+        };
+        assert!(kept.0.lock().unwrap().remove(&key).is_some());
+        let (rows, requested) = decode(None, policies[2], None);
+        assert_eq!(rows, *TEST_BATCH);
+        let metadata = test_file_parquet_metadata();
+        let (start, length) = metadata.row_group(1).column(1).byte_range();
+        assert_eq!(requested, vec![start..start + length]);
+        assert!(kept.0.lock().unwrap().contains_key(&key));
+    }
+
+    /// Columns inside lists and nullable structs need their levels, so they are decoded as
+    /// without a cache. Flat columns, and those of structs that cannot be null, come from it, but
+    /// only the bytes of the columns of the root are not requested.
+    #[test]
+    fn test_decoder_keeps_no_batches_of_nested_columns() {
+        use arrow_array::types::Int32Type;
+        use arrow_array::{Int32Array, ListArray, StructArray};
+        use arrow_buffer::NullBuffer;
+        use arrow_schema::{DataType, Field, Fields};
+        use std::collections::BTreeSet;
+
+        const ROWS: i32 = 100;
+        let number = |i: i32| (i % 7 != 3).then_some(i);
+        let numbers = || -> ArrayRef { Arc::new((0..ROWS).map(number).collect::<Int32Array>()) };
+        let strings: ArrayRef = Arc::new(
+            (0..ROWS)
+                .map(|i| (i % 5 != 0).then(|| format!("{i} is too long to be inlined")))
+                .collect::<StringViewArray>(),
+        );
+        let list: ArrayRef = Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>(
+            (0..ROWS).map(|i| (i % 6 != 0).then(|| (0..i % 4).map(number).collect::<Vec<_>>())),
+        ));
+        let fields = Fields::from(vec![Field::new("x", DataType::Int32, true)]);
+        let nulls = NullBuffer::from_iter((0..ROWS).map(|i| i % 3 != 0));
+        let nullable = StructArray::new(fields.clone(), vec![numbers()], Some(nulls));
+        let required = StructArray::new(fields, vec![numbers()], None);
+        let field = |name: &str, array: &dyn arrow_array::Array, nullable| {
+            Field::new(name, array.data_type().clone(), nullable)
+        };
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            field("number", &numbers(), true),
+            field("string", &strings, true),
+            field("list", &list, true),
+            field("nullable", &nullable, true),
+            field("required", &required, false),
+        ]));
+        let columns = vec![
+            numbers(),
+            strings,
+            list,
+            Arc::new(nullable) as _,
+            Arc::new(required) as _,
+        ];
+        let batch = RecordBatch::try_new(Arc::clone(&schema), columns).unwrap();
+
+        let mut output = vec![];
+        let mut writer = ArrowWriter::try_new(&mut output, Arc::clone(&schema), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let file = Bytes::from(output);
+        let len = file.len() as u64;
+        let mut decoder = ParquetMetaDataPushDecoder::try_new(len).unwrap();
+        decoder.push_range(0..len, file.clone()).unwrap();
+        let DecodeResult::Data(metadata) = decoder.try_decode().unwrap() else {
+            panic!("expected metadata");
+        };
+        let metadata = Arc::new(metadata);
+        let chunks = metadata.row_group(0).columns();
+
+        let kept = Arc::new(KeptBatches::default());
+        let selections = [
+            None,
+            None,
+            Some(vec![
+                RowSelector::skip(5),
+                RowSelector::select(20),
+                RowSelector::skip(30),
+                RowSelector::select(3),
+                RowSelector::skip(42),
+            ]),
+        ];
+        for (pass, selection) in selections.into_iter().enumerate() {
+            let mut builder = ParquetPushDecoderBuilder::try_new_decoder(Arc::clone(&metadata))
+                .unwrap()
+                .with_batch_size(16)
+                .with_page_cache(Some(Arc::new(BatchesOnly(Arc::clone(&kept))) as _));
+            let expected = match &selection {
+                None => batch.clone(),
+                Some(_) => {
+                    let parts = [batch.slice(5, 20), batch.slice(55, 3)];
+                    concat_batches(&schema, &parts).unwrap()
+                }
+            };
+            if let Some(selection) = selection {
+                builder = builder.with_row_selection(RowSelection::from(selection));
+            }
+            let mut decoder = builder.build().unwrap();
+            let (mut batches, mut requested) = (vec![], BTreeSet::new());
+            loop {
+                match decoder.try_decode().unwrap() {
+                    DecodeResult::Data(batch) => batches.push(batch),
+                    DecodeResult::Finished => break,
+                    DecodeResult::NeedsData(ranges) => {
+                        for range in ranges {
+                            let holds = |column: &usize| {
+                                let (start, length) = chunks[*column].byte_range();
+                                (start..start + length).contains(&range.start)
+                            };
+                            requested.insert((0..chunks.len()).find(holds).unwrap());
+                            let bytes = file.slice(range.start as usize..range.end as usize);
+                            decoder.push_range(range, bytes).unwrap();
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                concat_batches(&schema, &batches).unwrap(),
+                expected,
+                "{pass}"
+            );
+            // All the leaves, then those in the list and the structs.
+            let first = if pass == 0 { 0 } else { 2 };
+            assert_eq!(requested, BTreeSet::from_iter(first..5), "{pass}");
+        }
+        let columns = kept
+            .0
+            .lock()
+            .unwrap()
+            .keys()
+            .map(|key| key.column)
+            .collect();
+        let expected = BTreeSet::from([0, 1, 4]);
+        assert_eq!(expected, columns);
     }
 
     /// Returns a batch with 400 rows, with 3 columns: "a", "b", "c"

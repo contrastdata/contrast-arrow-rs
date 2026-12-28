@@ -18,7 +18,11 @@
 //! A cache of the decompressed pages of one file.
 
 use std::fmt::Debug;
+#[cfg(feature = "arrow")]
+use std::sync::Arc;
 
+#[cfg(feature = "arrow")]
+use arrow_array::ArrayRef;
 use bytes::Bytes;
 
 /// Decompressed pages of one Parquet file, kept by the caller so that a later read of a page
@@ -50,4 +54,46 @@ pub trait PageCache: Send + Sync + Debug {
         self.offer(offset, &page);
         page
     }
+
+    /// The decoded batches of the file, if the caller keeps those as well.
+    #[cfg(feature = "arrow")]
+    fn arrays(&self) -> Option<Arc<dyn ArrayCache>> {
+        None
+    }
+}
+
+/// A run of rows of one leaf column that an [`ArrayCache`] keeps: the `batch`-th `batch_size`
+/// rows of the column in its row group, or what is left of them at its end.
+#[cfg(feature = "arrow")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BatchKey {
+    /// The row group's position in the file.
+    pub row_group: usize,
+    /// The leaf column's position in the file's schema.
+    pub column: usize,
+    /// The rows of a batch.
+    pub batch_size: usize,
+    /// The batch's position in the row group.
+    pub batch: usize,
+}
+
+/// Decoded batches of the leaf columns of one Parquet file, kept by the caller so that a later
+/// read of the same rows neither decompresses nor decodes them again.
+///
+/// The cache must give a batch only for the file, at the version, whose bytes the reader reads.
+/// A reader ignores a batch of another data type or length than it would decode.
+#[cfg(feature = "arrow")]
+pub trait ArrayCache: Send + Sync + Debug {
+    /// The batch under `key`.
+    fn get(&self, key: &BatchKey) -> Option<ArrayRef>;
+
+    /// Whether to decode all of the batch under `key`, which the cache does not have, and offer
+    /// it, although only `rows` of its rows are read now. Asked once per read of the batch.
+    fn wants(&self, _key: &BatchKey, _rows: usize) -> bool {
+        false
+    }
+
+    /// Offers the batch under `key`, right after decoding all of its rows; the cache may keep it
+    /// or not.
+    fn offer(&self, key: &BatchKey, batch: &ArrayRef);
 }
