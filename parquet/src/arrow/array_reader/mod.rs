@@ -21,6 +21,7 @@ use crate::errors::Result;
 use arrow_array::ArrayRef;
 use arrow_schema::DataType as ArrowType;
 use std::any::Any;
+use std::ops::Range;
 use std::sync::Arc;
 
 use crate::arrow::record_reader::GenericRecordReader;
@@ -164,6 +165,9 @@ pub struct SharedBatches {
     pub row_group: usize,
     /// Whether the batches are all there is to read, as the column's pages were not fetched.
     pub complete: bool,
+    /// The rows whose pages were fetched, as ranges in order that do not touch; all of them if
+    /// `None`.
+    pub fetched: Option<Vec<Range<usize>>>,
     /// How many rows of each batch the read selects; all of them if `None`.
     pub selected: Option<Arc<[usize]>>,
 }

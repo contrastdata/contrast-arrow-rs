@@ -17,6 +17,7 @@
 //! [`SharedArrayReader`] wrapper around [`ArrayReader`]
 
 use std::any::Any;
+use std::ops::Range;
 use std::sync::Arc;
 
 use arrow_array::{Array, ArrayRef, BooleanArray, new_empty_array};
@@ -33,10 +34,12 @@ use crate::file::page_cache::{ArrayCache, BatchKey};
 ///
 /// It offers the cache a batch if a read asks for all of its rows. Of a batch that is not cached
 /// and of which a selection skips some rows, it decodes the others as without a cache, unless
-/// the cache [wants](ArrayCache::wants) it whole.
+/// the cache [wants](ArrayCache::wants) it whole and all of its pages were fetched.
 pub(crate) struct SharedArrayReader {
     inner: Box<dyn ArrayReader>,
     cache: Arc<dyn ArrayCache>,
+    /// See [`SharedBatches::fetched`].
+    fetched: Option<Vec<Range<usize>>>,
     /// See [`SharedBatches::selected`].
     selected: Option<Arc<[usize]>>,
     /// The key of the batch last looked up.
@@ -112,6 +115,7 @@ impl SharedArrayReader {
         Self {
             inner,
             cache: shared.cache,
+            fetched: shared.fetched,
             selected: shared.selected,
             key: BatchKey {
                 row_group: shared.row_group,
@@ -141,14 +145,27 @@ impl SharedArrayReader {
         self.found.clone()
     }
 
-    /// Decodes all `length` rows of the batch of the next row, if the cache wants that and `inner`
-    /// has not read past its first.
+    /// Whether the pages of all of `rows` were fetched.
+    fn is_fetched(&self, rows: Range<usize>) -> bool {
+        self.fetched.as_ref().is_none_or(|fetched| {
+            let at = fetched.partition_point(|range| range.end <= rows.start);
+            fetched
+                .get(at)
+                .is_some_and(|range| range.start <= rows.start && rows.end <= range.end)
+        })
+    }
+
+    /// Decodes all `length` rows of the batch of the next row, if the cache wants that, their
+    /// pages were fetched and `inner` has not read past its first.
     fn decode_wanted(&mut self, first: usize, length: usize) -> Result<Option<ArrayRef>> {
         let rows = match &self.selected {
             Some(selected) => selected.get(self.key.batch).copied().unwrap_or(0),
             None => length,
         };
-        if self.inner_position > first || !self.cache.wants(&self.key, rows) {
+        if self.inner_position > first
+            || !self.is_fetched(first..first + length)
+            || !self.cache.wants(&self.key, rows)
+        {
             return Ok(None);
         }
         self.take_inner()?;
@@ -454,6 +471,7 @@ mod tests {
             cache: Arc::clone(cache) as _,
             row_group: 0,
             complete: false,
+            fetched: None,
             selected: None,
         };
         let reader = SharedArrayReader::new(inner, shared, 0, rows as usize, 10);

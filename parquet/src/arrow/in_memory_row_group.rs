@@ -304,22 +304,57 @@ pub(crate) fn page_range(location: &PageLocation) -> Range<u64> {
     start..start + location.compressed_page_size as u64
 }
 
+/// The rows of the data pages at `locations` that are in `data`, the fetched pages of a flat column
+/// by their offset in the file, as ranges in order that do not touch.
+fn fetched_rows(
+    locations: &[PageLocation],
+    data: &[(usize, Bytes)],
+    row_count: usize,
+) -> Vec<Range<usize>> {
+    let mut rows: Vec<Range<usize>> = vec![];
+    let mut fetched = data.iter().map(|(offset, _)| *offset).peekable();
+    for (page, location) in locations.iter().enumerate() {
+        let offset = location.offset as usize;
+        // The dictionary page is before the first of them.
+        while fetched.next_if(|&fetched| fetched < offset).is_some() {}
+        if fetched.next_if_eq(&offset).is_none() {
+            continue;
+        }
+        let start = location.first_row_index as usize;
+        let end = locations
+            .get(page + 1)
+            .map_or(row_count, |next| next.first_row_index as usize);
+        match rows.last_mut() {
+            Some(last) if last.end == start => last.end = end,
+            _ => rows.push(start..end),
+        }
+    }
+    rows
+}
+
 impl RowGroups for InMemoryRowGroup<'_> {
     fn num_rows(&self) -> usize {
         self.row_count
     }
 
     fn array_cache(&self, i: usize) -> Option<SharedBatches> {
-        let (cache, complete) = match self.column_chunks[i].as_deref()? {
-            ColumnChunkData::Decoded(batches) => (Arc::clone(batches) as _, true),
-            ColumnChunkData::Dense { .. } => (self.page_cache.as_ref()?.arrays()?, false),
+        let kept = || self.page_cache.as_ref()?.arrays();
+        let (cache, complete, fetched) = match self.column_chunks[i].as_deref()? {
+            ColumnChunkData::Decoded(batches) => (Arc::clone(batches) as _, true, None),
+            ColumnChunkData::Dense { .. } => (kept()?, false, None),
             // It lacks the pages that a selection leaves out, which a whole batch may need.
-            ColumnChunkData::Sparse { .. } => return None,
+            ColumnChunkData::Sparse { data, .. } => {
+                let cache = kept()?;
+                let locations = self.page_index.as_ref()?.page_locations(i)?;
+                let fetched = fetched_rows(locations, data, self.row_count);
+                (cache, false, Some(fetched))
+            }
         };
         Some(SharedBatches {
             cache,
             row_group: self.row_group_idx,
             complete,
+            fetched,
             selected: self.selected.clone(),
         })
     }
