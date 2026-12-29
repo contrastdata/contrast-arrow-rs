@@ -254,4 +254,19 @@ impl RemainingRowGroups {
             }
         }
     }
+
+    /// The ranges [`Self::try_next_reader`] needs before it evaluates a predicate or returns a
+    /// reader; none if it needs none, or no row group remains.
+    pub fn next_request(&mut self) -> Result<Vec<Range<u64>>, ParquetError> {
+        self.row_group_reader_builder.set_only_requests(true);
+        let result = self.try_next_reader();
+        self.row_group_reader_builder.set_only_requests(false);
+        match result? {
+            DecodeResult::NeedsData(ranges) => Ok(ranges),
+            DecodeResult::Finished => Ok(vec![]),
+            DecodeResult::Data(_) => Err(ParquetError::General(String::from(
+                "Internal Error: a request returned a reader",
+            ))),
+        }
+    }
 }

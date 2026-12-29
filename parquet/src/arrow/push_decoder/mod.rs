@@ -543,6 +543,29 @@ impl ParquetPushDecoder {
         Ok(decode_result)
     }
 
+    /// Returns the ranges that [`Self::try_next_reader`] would ask for next, without evaluating
+    /// a predicate of the [`RowFilter`] or reading any row.
+    ///
+    /// Returns no ranges if the decoder can go on without more data, as when its [`PageCache`]
+    /// keeps the decoded batches that the next predicate reads; if it is finished; or while
+    /// [`Self::try_decode`] reads a row group.
+    ///
+    /// Use this to start fetching data early for a predicate that may still change, such as the
+    /// bound of a TopK: it is evaluated as late as [`Self::try_next_reader`] is called.
+    ///
+    /// Like [`DecodeResult::NeedsData`], this starts the next row group, so that the decoder is
+    /// no longer at a row-group boundary (see [`Self::is_at_row_group_boundary`]).
+    pub fn next_request(&mut self) -> Result<Vec<Range<u64>>, ParquetError> {
+        match &mut self.state {
+            ParquetDecoderState::ReadingRowGroup {
+                remaining_row_groups,
+            } => remaining_row_groups.next_request(),
+            ParquetDecoderState::DecodingRowGroup { .. } | ParquetDecoderState::Finished => {
+                Ok(vec![])
+            }
+        }
+    }
+
     /// Push data into the decoder for processing
     ///
     /// This is a convenience wrapper around [`Self::push_ranges`] for pushing a
@@ -3171,6 +3194,62 @@ mod test {
 
         fn arrays(&self) -> Option<Arc<dyn crate::file::page_cache::ArrayCache>> {
             Some(Arc::clone(&self.0) as _)
+        }
+    }
+
+    /// A request evaluates no predicate, whether or not the predicate's column is kept, and the
+    /// decoder then goes on as without it.
+    #[test]
+    fn test_next_request_evaluates_no_predicate() {
+        let kept = Arc::new(KeptBatches::default());
+        let evaluated = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for keeps_a in [false, true] {
+            let counter = Arc::clone(&evaluated);
+            let builder =
+                ParquetPushDecoderBuilder::try_new_decoder(test_file_parquet_metadata()).unwrap();
+            let schema = builder.metadata().file_metadata().schema_descr_ptr();
+            let filter = ArrowPredicateFn::new(
+                ProjectionMask::columns(&schema, ["a"]),
+                move |batch: RecordBatch| {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let a = batch.column(0).as_primitive::<Int64Type>();
+                    Ok(a.iter().map(|a| a.map(|a| a >= 390)).collect())
+                },
+            );
+            let mut decoder = builder
+                .with_batch_size(32)
+                .with_page_cache(Some(Arc::new(BatchesOnly(Arc::clone(&kept))) as _))
+                .with_projection(ProjectionMask::columns(&schema, ["b"]))
+                .with_row_filter(RowFilter::new(vec![Box::new(filter)]))
+                .build()
+                .unwrap();
+            evaluated.store(0, std::sync::atomic::Ordering::Relaxed);
+            for _ in 0..2 {
+                // The chunk of "a" in the first row group, unless its batches are kept.
+                assert_eq!(decoder.next_request().unwrap().len(), usize::from(!keeps_a));
+            }
+            assert_eq!(evaluated.load(std::sync::atomic::Ordering::Relaxed), 0);
+            assert!(!decoder.is_at_row_group_boundary());
+            let mut batches = vec![];
+            loop {
+                // What it asks for is what the decoder needs.
+                let ranges = decoder.next_request().unwrap();
+                if !ranges.is_empty() {
+                    push_ranges_to_decoder(&mut decoder, ranges);
+                    assert_eq!(decoder.next_request().unwrap(), vec![]);
+                }
+                match decoder.try_next_reader().unwrap() {
+                    DecodeResult::Data(reader) => batches.extend(reader.map(|b| b.unwrap())),
+                    DecodeResult::NeedsData(ranges) => {
+                        assert_eq!(decoder.next_request().unwrap(), ranges)
+                    }
+                    DecodeResult::Finished => break,
+                }
+            }
+            assert_eq!(decoder.next_request().unwrap(), vec![]);
+            assert!(evaluated.load(std::sync::atomic::Ordering::Relaxed) > 0);
+            let rows = concat_batches(&batches[0].schema(), &batches).unwrap();
+            assert_eq!(rows, TEST_BATCH.slice(390, 10).project(&[1]).unwrap());
         }
     }
 

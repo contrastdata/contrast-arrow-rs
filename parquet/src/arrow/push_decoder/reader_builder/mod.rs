@@ -210,6 +210,10 @@ pub(crate) struct RowGroupReaderBuilder {
 
     /// The decompressed pages of the file, if the caller keeps them.
     page_cache: Option<Arc<dyn PageCache>>,
+
+    /// Whether [`Self::try_build`] returns, with no ranges, where it has the data that a
+    /// predicate or the output needs, instead of reading it.
+    only_requests: bool,
 }
 
 /// The parts of a [`RowGroupReaderBuilder`] needed to rebuild it, recovered by
@@ -278,7 +282,13 @@ impl RowGroupReaderBuilder {
             buffers,
             stages: Arc::new(stages),
             page_cache,
+            only_requests: false,
         }
+    }
+
+    /// See [`Self::only_requests`].
+    pub(crate) fn set_only_requests(&mut self, only_requests: bool) {
+        self.only_requests = only_requests;
     }
 
     /// Decompose into [`RowGroupReaderBuilderParts`] so the builder can be
@@ -301,6 +311,7 @@ impl RowGroupReaderBuilder {
             // Recomputed from `filter` when the builder is rebuilt.
             stages: _,
             page_cache,
+            only_requests: _,
         } = self;
         RowGroupReaderBuilderParts {
             batch_size,
@@ -547,7 +558,7 @@ impl RowGroupReaderBuilder {
             } => {
                 // figure out what ranges we still need
                 let needed_ranges = data_request.needed_ranges(&self.buffers);
-                if !needed_ranges.is_empty() {
+                if !needed_ranges.is_empty() || self.only_requests {
                     // still need data
                     return Ok(NextState::result(
                         RowGroupDecoderState::WaitingOnFilterData {
@@ -730,7 +741,7 @@ impl RowGroupReaderBuilder {
                 cache_info,
             } => {
                 let needed_ranges = data_request.needed_ranges(&self.buffers);
-                if !needed_ranges.is_empty() {
+                if !needed_ranges.is_empty() || self.only_requests {
                     // still need data
                     return Ok(NextState::result(
                         RowGroupDecoderState::WaitingOnData {
