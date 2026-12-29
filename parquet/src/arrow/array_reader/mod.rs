@@ -75,7 +75,7 @@ pub use map_array::MapArrayReader;
 pub use null_array::NullArrayReader;
 pub use primitive_array::PrimitiveArrayReader;
 pub use row_group_cache::RowGroupCache;
-pub(crate) use shared_array_reader::{SharedArrayReader, is_batch_of};
+pub(crate) use shared_array_reader::{SharedArrayReader, batch_of};
 pub use struct_array::StructArrayReader;
 
 /// Reads Parquet data into Arrow Arrays.
