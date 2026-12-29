@@ -21,8 +21,10 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::UInt8Type;
-use arrow_array::{Array, ArrayRef, BooleanArray, new_empty_array};
+use arrow_array::types::{ByteViewType, UInt8Type};
+use arrow_array::{
+    Array, ArrayRef, BooleanArray, GenericByteViewArray, UInt8Array, new_empty_array,
+};
 use arrow_buffer::BooleanBufferBuilder;
 use arrow_schema::DataType as ArrowType;
 
@@ -126,14 +128,41 @@ pub(crate) fn batch_of(batch: ArrayRef, data_type: &ArrowType) -> Option<ArrayRe
 
 /// The values of a batch that a cache keeps as keys of its few distinct ones.
 fn unpack(batch: ArrayRef) -> Result<ArrayRef> {
-    match batch.as_dictionary_opt::<UInt8Type>() {
-        Some(packed) => Ok(arrow_select::take::take(
-            packed.values(),
-            packed.keys(),
-            None,
-        )?),
-        None => Ok(batch),
+    let Some(packed) = batch.as_dictionary_opt::<UInt8Type>() else {
+        return Ok(batch);
+    };
+    let (keys, values) = (packed.keys(), packed.values());
+    let unpacked = match values.data_type() {
+        ArrowType::Utf8View => unpack_views(keys, values.as_string_view()),
+        ArrowType::BinaryView => unpack_views(keys, values.as_binary_view()),
+        _ => None,
+    };
+    match unpacked {
+        Some(unpacked) => Ok(unpacked),
+        None => Ok(arrow_select::take::take(values, keys, None)?),
     }
+}
+
+/// What `take` returns, in a third of its time: it has a view for every key there can be, so it
+/// need not compare each with the number of `values`. `None` if some of those are null.
+fn unpack_views<T: ByteViewType>(
+    keys: &UInt8Array,
+    values: &GenericByteViewArray<T>,
+) -> Option<ArrayRef> {
+    let mut views = [0; 1 << u8::BITS];
+    if values.null_count() > 0 || values.len() > views.len() {
+        return None;
+    }
+    views[..values.len()].copy_from_slice(values.views());
+    let unpacked: Vec<u128> = (keys.values().iter())
+        .map(|&key| views[usize::from(key)])
+        .collect();
+    let strings = Arc::clone(values.data_buffers());
+    // SAFETY: each view is one of `values`, whose strings these are, or that of an empty string.
+    let unpacked = unsafe {
+        GenericByteViewArray::<T>::new_unchecked(unpacked.into(), strings, keys.nulls().cloned())
+    };
+    Some(Arc::new(unpacked))
 }
 
 impl SharedArrayReader {
@@ -441,7 +470,7 @@ mod tests {
     use std::sync::Mutex;
 
     use arrow_array::types::Int32Type;
-    use arrow_array::{DictionaryArray, Int32Array, StringViewArray, UInt8Array};
+    use arrow_array::{DictionaryArray, Int32Array, StringViewArray};
     use rand::{RngExt, SeedableRng, rngs::StdRng};
 
     use super::*;
@@ -602,6 +631,32 @@ mod tests {
         }
         // The bytes may not be a string.
         assert!(batch_of(Arc::new(expected), &ArrowType::Utf8View).is_none());
+    }
+
+    #[test]
+    fn keys_are_unpacked_as_take_does() {
+        let strings = |count: usize| (0..count).map(|i| format!("{i}{}", "x".repeat(i % 20)));
+        let random = &mut StdRng::seed_from_u64(1);
+        for count in [1, 2, 200, 256] {
+            for (null_keys, null_values) in [(false, false), (true, false), (true, true)] {
+                let keys: UInt8Array = (0..1000)
+                    .map(|i| (!null_keys || i % 7 > 0).then(|| random.random_range(0..count) as u8))
+                    .collect();
+                let strings = strings(count).enumerate();
+                let values: StringViewArray = strings
+                    .map(|(i, string)| (!null_values || i % 5 > 0).then_some(string))
+                    .collect();
+                let bytes: ArrayRef = Arc::new(values.clone().to_binary_view());
+                for values in [Arc::new(values) as ArrayRef, bytes] {
+                    let packed = DictionaryArray::new(keys.clone(), Arc::clone(&values));
+                    let packed = packed.slice(3, 900);
+                    let taken = arrow_select::take::take(&values, packed.keys(), None).unwrap();
+                    let unpacked = unpack(Arc::new(packed)).unwrap();
+                    unpacked.to_data().validate_full().unwrap();
+                    assert_eq!(&unpacked, &taken);
+                }
+            }
+        }
     }
 
     #[test]
