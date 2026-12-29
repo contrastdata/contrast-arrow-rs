@@ -16,7 +16,7 @@
 // under the License.
 
 use crate::arrow::ProjectionMask;
-use crate::arrow::array_reader::{RowGroups, SharedBatches};
+use crate::arrow::array_reader::{RowGroups, SharedBatches, batch_of};
 use crate::arrow::arrow_reader::RowSelection;
 use crate::column::page::{PageIterator, PageReader};
 use crate::errors::ParquetError;
@@ -304,22 +304,57 @@ pub(crate) fn page_range(location: &PageLocation) -> Range<u64> {
     start..start + location.compressed_page_size as u64
 }
 
+/// The rows of the data pages at `locations` that are in `data`, the fetched pages of a flat column
+/// by their offset in the file, as ranges in order that do not touch.
+fn fetched_rows(
+    locations: &[PageLocation],
+    data: &[(usize, Bytes)],
+    row_count: usize,
+) -> Vec<Range<usize>> {
+    let mut rows: Vec<Range<usize>> = vec![];
+    let mut fetched = data.iter().map(|(offset, _)| *offset).peekable();
+    for (page, location) in locations.iter().enumerate() {
+        let offset = location.offset as usize;
+        // The dictionary page is before the first of them.
+        while fetched.next_if(|&fetched| fetched < offset).is_some() {}
+        if fetched.next_if_eq(&offset).is_none() {
+            continue;
+        }
+        let start = location.first_row_index as usize;
+        let end = locations
+            .get(page + 1)
+            .map_or(row_count, |next| next.first_row_index as usize);
+        match rows.last_mut() {
+            Some(last) if last.end == start => last.end = end,
+            _ => rows.push(start..end),
+        }
+    }
+    rows
+}
+
 impl RowGroups for InMemoryRowGroup<'_> {
     fn num_rows(&self) -> usize {
         self.row_count
     }
 
     fn array_cache(&self, i: usize) -> Option<SharedBatches> {
-        let (cache, complete) = match self.column_chunks[i].as_deref()? {
-            ColumnChunkData::Decoded(batches) => (Arc::clone(batches) as _, true),
-            ColumnChunkData::Dense { .. } => (self.page_cache.as_ref()?.arrays()?, false),
+        let kept = || self.page_cache.as_ref()?.arrays();
+        let (cache, complete, fetched) = match self.column_chunks[i].as_deref()? {
+            ColumnChunkData::Decoded(batches) => (Arc::clone(batches) as _, true, None),
+            ColumnChunkData::Dense { .. } => (kept()?, false, None),
             // It lacks the pages that a selection leaves out, which a whole batch may need.
-            ColumnChunkData::Sparse { .. } => return None,
+            ColumnChunkData::Sparse { data, .. } => {
+                let cache = kept()?;
+                let locations = self.page_index.as_ref()?.page_locations(i)?;
+                let fetched = fetched_rows(locations, data, self.row_count);
+                (cache, false, Some(fetched))
+            }
         };
         Some(SharedBatches {
             cache,
             row_group: self.row_group_idx,
             complete,
+            fetched,
             selected: self.selected.clone(),
         })
     }
@@ -411,21 +446,16 @@ impl DecodedBatches {
         selected: &[usize],
         row_count: usize,
     ) -> Option<Self> {
-        let size = first.batch_size;
-        let batches = selected
-            .iter()
-            .enumerate()
-            .map(|(batch, &selected)| {
-                if selected == 0 {
-                    return Some(None);
-                }
-                let length = size.min(row_count - batch * size);
-                cache
-                    .get(&BatchKey { batch, ..first })
-                    .filter(|array| array.len() == length && array.data_type() == data_type)
-                    .map(Some)
-            })
-            .collect::<Option<Vec<_>>>()?;
+        let keys = selected.iter().enumerate();
+        let keys = keys.filter(|&(_, &selected)| selected > 0);
+        let keys: Vec<_> = keys.map(|(batch, _)| BatchKey { batch, ..first }).collect();
+        let mut batches = vec![None; selected.len()];
+        for (key, found) in keys.iter().zip(cache.get_all(&keys)?) {
+            let size = first.batch_size;
+            let length = size.min(row_count - key.batch * size);
+            let found = Some(found).filter(|found| found.len() == length)?;
+            batches[key.batch] = Some(batch_of(found, data_type)?);
+        }
         Some(Self { first, batches })
     }
 

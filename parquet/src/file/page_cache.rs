@@ -81,11 +81,19 @@ pub struct BatchKey {
 /// read of the same rows neither decompresses nor decodes them again.
 ///
 /// The cache must give a batch only for the file, at the version, whose bytes the reader reads.
-/// A reader ignores a batch of another data type or length than it would decode.
+/// A reader ignores a batch of another data type or length than it would decode, but takes a
+/// dictionary with `UInt8` keys in place of its values, and strings in place of bytes.
 #[cfg(feature = "arrow")]
 pub trait ArrayCache: Send + Sync + Debug {
     /// The batch under `key`.
     fn get(&self, key: &BatchKey) -> Option<ArrayRef>;
+
+    /// The batches under `keys`, in their order, if the cache has them all. If not, the reader
+    /// asks for each of them once more as it gets there, so a cache that keeps count of what is
+    /// read should count none of them here.
+    fn get_all(&self, keys: &[BatchKey]) -> Option<Vec<ArrayRef>> {
+        keys.iter().map(|key| self.get(key)).collect()
+    }
 
     /// Whether to decode all of the batch under `key`, which the cache does not have, and offer
     /// it, although only `rows` of its rows are read now. Asked once per read of the batch.

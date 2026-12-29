@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::arrow::array_reader::ArrayReader;
+use crate::arrow::array_reader::{ArrayReader, SelectedRows};
 use crate::arrow::record_reader::definition_levels::build_filtered_validity_bitmap;
 use crate::errors::{ParquetError, Result};
 use arrow_array::{Array, ArrayRef, StructArray, builder::BooleanBufferBuilder};
@@ -87,6 +87,34 @@ impl ArrayReader for StructArrayReader {
             }
         }
         Ok(read.unwrap_or(0))
+    }
+
+    fn consume_selected(&mut self, selected: &SelectedRows) -> Result<ArrayRef> {
+        let DataType::Struct(fields) = &self.data_type else {
+            return selected.filter(&self.consume_batch()?);
+        };
+        // The levels that say which structs are null are those of all rows.
+        if self.nullable || self.children.is_empty() {
+            return selected.filter(&self.consume_batch()?);
+        }
+        let fields = fields.clone();
+        let children = self
+            .children
+            .iter_mut()
+            .map(|reader| reader.consume_selected(selected))
+            .collect::<Result<Vec<_>>>()?;
+        let rows = selected.mask().true_count();
+        if let Some(child) = children.iter().find(|child| child.len() != rows) {
+            return Err(general_err!(
+                "StructArrayReader out of sync in consume_selected, expected {} rows, got {}",
+                rows,
+                child.len()
+            ));
+        }
+        // SAFETY: the readers return arrays of the types of the fields, of `rows` rows each.
+        Ok(Arc::new(unsafe {
+            StructArray::new_unchecked_with_length(fields, children, None, rows)
+        }))
     }
 
     fn consume_batch(&mut self) -> Result<ArrayRef> {

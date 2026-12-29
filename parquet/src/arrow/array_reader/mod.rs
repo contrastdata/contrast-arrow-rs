@@ -18,9 +18,12 @@
 //! Logic for reading into arrow arrays: [`ArrayReader`] and [`RowGroups`]
 
 use crate::errors::Result;
-use arrow_array::ArrayRef;
+use arrow_array::{Array, ArrayRef, BooleanArray};
 use arrow_schema::DataType as ArrowType;
+use arrow_select::filter::{FilterBuilder, FilterPredicate};
 use std::any::Any;
+use std::cell::OnceCell;
+use std::ops::Range;
 use std::sync::Arc;
 
 use crate::arrow::record_reader::GenericRecordReader;
@@ -72,7 +75,7 @@ pub use map_array::MapArrayReader;
 pub use null_array::NullArrayReader;
 pub use primitive_array::PrimitiveArrayReader;
 pub use row_group_cache::RowGroupCache;
-pub(crate) use shared_array_reader::SharedArrayReader;
+pub(crate) use shared_array_reader::{SharedArrayReader, batch_of};
 pub use struct_array::StructArrayReader;
 
 /// Reads Parquet data into Arrow Arrays.
@@ -116,6 +119,13 @@ pub trait ArrayReader: Send {
     /// into an arrow array and return it.
     fn consume_batch(&mut self) -> Result<ArrayRef>;
 
+    /// Like [`Self::consume_batch`], but returns only the `selected` ones of the rows.
+    ///
+    /// The levels are those of all rows, or none.
+    fn consume_selected(&mut self, selected: &SelectedRows) -> Result<ArrayRef> {
+        selected.filter(&self.consume_batch()?)
+    }
+
     /// Skips over `num_records` records, returning the number of rows skipped
     ///
     /// Note that calling `skip_records` with large values of `num_records` is
@@ -155,6 +165,35 @@ pub trait ArrayReader: Send {
     }
 }
 
+/// Which of the rows that a reader has buffered are wanted.
+pub struct SelectedRows {
+    mask: BooleanArray,
+    /// Made once for all columns that are filtered by it.
+    predicate: OnceCell<FilterPredicate>,
+}
+
+impl SelectedRows {
+    /// The rows set in `mask`, which has one bit for each buffered row and no nulls.
+    pub(crate) fn new(mask: BooleanArray) -> Self {
+        Self {
+            mask,
+            predicate: OnceCell::new(),
+        }
+    }
+
+    pub(crate) fn mask(&self) -> &BooleanArray {
+        &self.mask
+    }
+
+    /// The selected ones of all buffered rows.
+    pub(crate) fn filter(&self, rows: &dyn Array) -> Result<ArrayRef> {
+        let predicate = self
+            .predicate
+            .get_or_init(|| FilterBuilder::new(&self.mask).optimize().build());
+        Ok(predicate.filter(rows)?)
+    }
+}
+
 /// Where the decoded batches of a column of a row group come from.
 #[derive(Debug)]
 pub struct SharedBatches {
@@ -164,6 +203,9 @@ pub struct SharedBatches {
     pub row_group: usize,
     /// Whether the batches are all there is to read, as the column's pages were not fetched.
     pub complete: bool,
+    /// The rows whose pages were fetched, as ranges in order that do not touch; all of them if
+    /// `None`.
+    pub fetched: Option<Vec<Range<usize>>>,
     /// How many rows of each batch the read selects; all of them if `None`.
     pub selected: Option<Arc<[usize]>>,
 }

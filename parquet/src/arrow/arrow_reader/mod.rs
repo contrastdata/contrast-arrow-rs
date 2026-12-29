@@ -18,10 +18,9 @@
 //! Contains reader which reads parquet data into arrow [`RecordBatch`]
 
 use arrow_array::cast::AsArray;
-use arrow_array::{BooleanArray, RecordBatch, RecordBatchReader};
+use arrow_array::{ArrayRef, BooleanArray, RecordBatch, RecordBatchReader};
 use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
 use arrow_schema::{ArrowError, DataType as ArrowType, FieldRef, Schema, SchemaRef};
-use arrow_select::filter::filter_record_batch;
 pub use filter::{ArrowPredicate, ArrowPredicateFn, RowFilter};
 use selection::MaskCursor;
 pub use selection::{
@@ -30,7 +29,7 @@ pub use selection::{
 use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
 
-use crate::arrow::array_reader::{ArrayReader, ArrayReaderBuilder};
+use crate::arrow::array_reader::{ArrayReader, ArrayReaderBuilder, SelectedRows};
 pub use crate::arrow::array_reader::{RowGroups, SharedBatches};
 use crate::arrow::schema::{
     ParquetField, parquet_to_arrow_schema_and_fields, virtual_type::is_virtual_column,
@@ -1636,7 +1635,11 @@ impl FilterMaskAccumulator {
 
 /// Converts the projection buffered by `array_reader` into a record batch.
 fn consume_record_batch(array_reader: &mut dyn ArrayReader) -> Result<RecordBatch> {
-    let array = array_reader.consume_batch()?;
+    record_batch(array_reader.consume_batch()?)
+}
+
+/// The columns of the struct array that the reader of a projection returns.
+fn record_batch(array: ArrayRef) -> Result<RecordBatch> {
     let struct_array = array.as_struct_opt().ok_or_else(|| {
         ArrowError::ParquetError("Struct array reader should return struct array".to_string())
     })?;
@@ -1699,8 +1702,8 @@ fn read_mask_batch(
     let filter_mask = filter_mask
         .finish()
         .ok_or_else(|| general_err!("Internal Error: decoded Mask batch has no filter values"))?;
-    let batch = consume_record_batch(array_reader)?;
-    let filtered_batch = filter_record_batch(&batch, &BooleanArray::from(filter_mask))?;
+    let selected = SelectedRows::new(BooleanArray::from(filter_mask));
+    let filtered_batch = record_batch(array_reader.consume_selected(&selected)?)?;
     if filtered_batch.num_rows() != selected_rows {
         return Err(general_err!(
             "filtered rows mismatch selection - expected {}, got {}",

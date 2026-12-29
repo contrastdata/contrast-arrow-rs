@@ -17,13 +17,16 @@
 //! [`SharedArrayReader`] wrapper around [`ArrayReader`]
 
 use std::any::Any;
+use std::ops::Range;
 use std::sync::Arc;
 
+use arrow_array::cast::AsArray;
+use arrow_array::types::UInt8Type;
 use arrow_array::{Array, ArrayRef, BooleanArray, new_empty_array};
 use arrow_buffer::BooleanBufferBuilder;
 use arrow_schema::DataType as ArrowType;
 
-use crate::arrow::array_reader::{ArrayReader, SharedBatches};
+use crate::arrow::array_reader::{ArrayReader, SelectedRows, SharedBatches};
 use crate::arrow::schema::ParquetField;
 use crate::errors::{ParquetError, Result};
 use crate::file::page_cache::{ArrayCache, BatchKey};
@@ -33,10 +36,12 @@ use crate::file::page_cache::{ArrayCache, BatchKey};
 ///
 /// It offers the cache a batch if a read asks for all of its rows. Of a batch that is not cached
 /// and of which a selection skips some rows, it decodes the others as without a cache, unless
-/// the cache [wants](ArrayCache::wants) it whole.
+/// the cache [wants](ArrayCache::wants) it whole and all of its pages were fetched.
 pub(crate) struct SharedArrayReader {
     inner: Box<dyn ArrayReader>,
     cache: Arc<dyn ArrayCache>,
+    /// See [`SharedBatches::fetched`].
+    fetched: Option<Vec<Range<usize>>>,
     /// See [`SharedBatches::selected`].
     selected: Option<Arc<[usize]>>,
     /// The key of the batch last looked up.
@@ -77,18 +82,57 @@ impl Part {
         }
     }
 
-    fn finish(mut self) -> Result<ArrayRef> {
+    /// Its rows, or those `wanted` of them, which are looked up only then if the batch has keys.
+    fn finish(mut self, wanted: Option<&BooleanArray>) -> Result<ArrayRef> {
         let length = self.selected.len();
-        let batch = if length == self.batch.len() {
+        let mut batch = if length == self.batch.len() {
             self.batch
         } else {
             self.batch.slice(self.start, length)
         };
-        if self.rows == length {
-            return Ok(batch);
+        if self.rows != length {
+            let mask = BooleanArray::from(self.selected.finish());
+            batch = arrow_select::filter::filter(&batch, &mask)?;
         }
-        let mask = BooleanArray::from(self.selected.finish());
-        Ok(arrow_select::filter::filter(&batch, &mask)?)
+        if let Some(wanted) = wanted {
+            batch = arrow_select::filter::filter(&batch, wanted)?;
+        }
+        unpack(batch)
+    }
+}
+
+/// `batch` with values of `data_type`, or keys of such values that [`unpack`] takes; `None` if it
+/// has others. Strings are also batches of the bytes they are made of, which takes no copy.
+pub(crate) fn batch_of(batch: ArrayRef, data_type: &ArrowType) -> Option<ArrayRef> {
+    let is_wanted = |found: &ArrowType| found == data_type;
+    let is_string =
+        |found: &ArrowType| *found == ArrowType::Utf8View && *data_type == ArrowType::BinaryView;
+    let bytes = |strings: &ArrayRef| -> ArrayRef {
+        Arc::new(strings.as_string_view().clone().to_binary_view())
+    };
+    match batch.data_type() {
+        found if is_wanted(found) => Some(batch),
+        found if is_string(found) => Some(bytes(&batch)),
+        ArrowType::Dictionary(key, values) if **key == ArrowType::UInt8 => {
+            if is_wanted(values) {
+                return Some(batch);
+            }
+            let packed = batch.as_dictionary::<UInt8Type>();
+            is_string(values).then(|| Arc::new(packed.with_values(bytes(packed.values()))) as _)
+        }
+        _ => None,
+    }
+}
+
+/// The values of a batch that a cache keeps as keys of its few distinct ones.
+fn unpack(batch: ArrayRef) -> Result<ArrayRef> {
+    match batch.as_dictionary_opt::<UInt8Type>() {
+        Some(packed) => Ok(arrow_select::take::take(
+            packed.values(),
+            packed.keys(),
+            None,
+        )?),
+        None => Ok(batch),
     }
 }
 
@@ -112,6 +156,7 @@ impl SharedArrayReader {
         Self {
             inner,
             cache: shared.cache,
+            fetched: shared.fetched,
             selected: shared.selected,
             key: BatchKey {
                 row_group: shared.row_group,
@@ -134,21 +179,36 @@ impl SharedArrayReader {
         if !self.looked_up || self.key.batch != batch {
             self.key.batch = batch;
             self.looked_up = true;
-            self.found = self.cache.get(&self.key).filter(|found| {
-                found.len() == length && found.data_type() == self.inner.get_data_type()
-            });
+            self.found = self
+                .cache
+                .get(&self.key)
+                .filter(|found| found.len() == length)
+                .and_then(|found| batch_of(found, self.inner.get_data_type()));
         }
         self.found.clone()
     }
 
-    /// Decodes all `length` rows of the batch of the next row, if the cache wants that and `inner`
-    /// has not read past its first.
+    /// Whether the pages of all of `rows` were fetched.
+    fn is_fetched(&self, rows: Range<usize>) -> bool {
+        self.fetched.as_ref().is_none_or(|fetched| {
+            let at = fetched.partition_point(|range| range.end <= rows.start);
+            fetched
+                .get(at)
+                .is_some_and(|range| range.start <= rows.start && rows.end <= range.end)
+        })
+    }
+
+    /// Decodes all `length` rows of the batch of the next row, if the cache wants that, their
+    /// pages were fetched and `inner` has not read past its first.
     fn decode_wanted(&mut self, first: usize, length: usize) -> Result<Option<ArrayRef>> {
         let rows = match &self.selected {
             Some(selected) => selected.get(self.key.batch).copied().unwrap_or(0),
             None => length,
         };
-        if self.inner_position > first || !self.cache.wants(&self.key, rows) {
+        if self.inner_position > first
+            || !self.is_fetched(first..first + length)
+            || !self.cache.wants(&self.key, rows)
+        {
             return Ok(None);
         }
         self.take_inner()?;
@@ -179,6 +239,17 @@ impl SharedArrayReader {
             self.parts.push(Part::new(batch, 0, rows));
         }
         Ok(())
+    }
+
+    fn concat(&self, mut arrays: Vec<ArrayRef>) -> Result<ArrayRef> {
+        match arrays.len() {
+            0 => Ok(new_empty_array(self.inner.get_data_type())),
+            1 => Ok(arrays.remove(0)),
+            _ => {
+                let arrays = arrays.iter().map(|array| array.as_ref());
+                Ok(arrow_select::concat::concat(&arrays.collect::<Vec<_>>())?)
+            }
+        }
     }
 
     /// Reads the next `rows` rows into `inner`; returns how many there were.
@@ -269,22 +340,27 @@ impl ArrayReader for SharedArrayReader {
             return self.inner.consume_batch();
         }
         self.take_inner()?;
-        let mut parts = std::mem::take(&mut self.parts);
-        match parts.len() {
-            0 => Ok(new_empty_array(self.inner.get_data_type())),
-            1 => parts.remove(0).finish(),
-            _ => {
-                let arrays = parts
-                    .into_iter()
-                    .map(Part::finish)
-                    .collect::<Result<Vec<_>>>()?;
-                let arrays = arrays
-                    .iter()
-                    .map(|array| array.as_ref())
-                    .collect::<Vec<_>>();
-                Ok(arrow_select::concat::concat(&arrays)?)
+        let parts = std::mem::take(&mut self.parts);
+        let parts = parts.into_iter().map(|part| part.finish(None));
+        self.concat(parts.collect::<Result<_>>()?)
+    }
+
+    fn consume_selected(&mut self, selected: &SelectedRows) -> Result<ArrayRef> {
+        if self.parts.is_empty() {
+            return selected.filter(&self.consume_batch()?);
+        }
+        self.take_inner()?;
+        let (mut start, mut arrays) = (0, vec![]);
+        for part in std::mem::take(&mut self.parts) {
+            let wanted = selected.mask().slice(start, part.rows);
+            start += part.rows;
+            match wanted.true_count() {
+                0 => {}
+                count if count == wanted.len() => arrays.push(part.finish(None)?),
+                _ => arrays.push(part.finish(Some(&wanted))?),
             }
         }
+        self.concat(arrays)
     }
 
     fn skip_records(&mut self, num_records: usize) -> Result<usize> {
@@ -364,9 +440,8 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Mutex;
 
-    use arrow_array::Int32Array;
-    use arrow_array::cast::AsArray;
     use arrow_array::types::Int32Type;
+    use arrow_array::{DictionaryArray, Int32Array, StringViewArray, UInt8Array};
     use rand::{RngExt, SeedableRng, rngs::StdRng};
 
     use super::*;
@@ -454,6 +529,7 @@ mod tests {
             cache: Arc::clone(cache) as _,
             row_group: 0,
             complete: false,
+            fetched: None,
             selected: None,
         };
         let reader = SharedArrayReader::new(inner, shared, 0, rows as usize, 10);
@@ -507,6 +583,28 @@ mod tests {
     }
 
     #[test]
+    fn strings_are_batches_of_their_bytes() {
+        let strings: ArrayRef = Arc::new(StringViewArray::from(vec![
+            Some("short"),
+            None,
+            Some("longer than a view has room for"),
+        ]));
+        let expected = strings.as_string_view().clone().to_binary_view();
+        let keys = UInt8Array::from(vec![0, 1, 2]);
+        let packed: ArrayRef = Arc::new(DictionaryArray::new(keys, Arc::clone(&strings)));
+        for batch in [&strings, &packed] {
+            let same = batch_of(Arc::clone(batch), &ArrowType::Utf8View).unwrap();
+            assert!(Arc::ptr_eq(&same, batch));
+            let bytes = batch_of(Arc::clone(batch), &ArrowType::BinaryView).unwrap();
+            let bytes = unpack(bytes).unwrap();
+            assert_eq!(bytes.as_binary_view(), &expected);
+            assert!(batch_of(Arc::clone(batch), &ArrowType::Int32).is_none());
+        }
+        // The bytes may not be a string.
+        assert!(batch_of(Arc::new(expected), &ArrowType::Utf8View).is_none());
+    }
+
+    #[test]
     fn any_mix_of_reads_and_skips_returns_the_selected_rows() {
         let mut rng = StdRng::seed_from_u64(7);
         for round in 0..200 {
@@ -531,9 +629,20 @@ mod tests {
                     assert_eq!(done.unwrap(), there as usize);
                     position += there;
                     if rng.random_bool(0.3) {
-                        let batch = reader.consume_batch().unwrap();
+                        let mut expected = std::mem::take(&mut expected);
+                        let batch = if rng.random_bool(0.5) {
+                            reader.consume_batch().unwrap()
+                        } else {
+                            let wanted = [0.0, 0.1, 0.9, 1.0][rng.random_range(0..4)];
+                            let mask = (0..expected.len()).map(|_| rng.random_bool(wanted));
+                            let mask = mask.collect::<Vec<_>>();
+                            let mut keep = mask.iter();
+                            expected.retain(|_| *keep.next().unwrap());
+                            let selected = SelectedRows::new(BooleanArray::from(mask));
+                            reader.consume_selected(&selected).unwrap()
+                        };
                         let batch = batch.as_primitive::<Int32Type>().iter().collect::<Vec<_>>();
-                        assert_eq!(batch, std::mem::take(&mut expected));
+                        assert_eq!(batch, expected);
                     }
                 }
                 let batch = reader.consume_batch().unwrap();
