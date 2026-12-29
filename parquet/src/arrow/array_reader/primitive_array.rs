@@ -24,10 +24,10 @@ use crate::data_type::{DataType, Int96};
 use crate::errors::Result;
 use crate::schema::types::ColumnDescPtr;
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, Date64Array, Decimal64Array, Decimal128Array, Decimal256Array,
-    Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, PrimitiveArray,
-    UInt8Array, UInt16Array, builder::PrimitiveDictionaryBuilder, cast::AsArray, downcast_integer,
-    types::*,
+    Array, ArrayRef, ArrowNativeTypeOp, BooleanArray, Date64Array, Decimal64Array, Decimal128Array,
+    Decimal256Array, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
+    PrimitiveArray, UInt8Array, UInt16Array, builder::PrimitiveDictionaryBuilder, cast::AsArray,
+    downcast_integer, types::*,
 };
 use arrow_array::{
     TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
@@ -190,11 +190,11 @@ where
                 nulls,
             )),
             PhysicalType::FLOAT => Arc::new(Float32Array::new(
-                ScalarBuffer::new(record_data, 0, len),
+                canonicalize_nans(ScalarBuffer::new(record_data, 0, len), f32::NAN),
                 nulls,
             )),
             PhysicalType::DOUBLE => Arc::new(Float64Array::new(
-                ScalarBuffer::new(record_data, 0, len),
+                canonicalize_nans(ScalarBuffer::new(record_data, 0, len), f64::NAN),
                 nulls,
             )),
             PhysicalType::INT96 => Arc::new(Int64Array::new(
@@ -231,6 +231,25 @@ where
     fn max_def_level(&self) -> i16 {
         self.record_reader.max_def_level()
     }
+}
+
+/// `values` with every NaN, whatever its sign and payload, replaced by `nan`.
+///
+/// Arrow orders floats by their bits, so it sorts a NaN with the sign bit set before
+/// every number. Such NaNs are common in files that x86 machines wrote, as those from
+/// pandas, NumPy and DuckDB: it is what `0.0 / 0.0` returns there. SQL has one NaN, above
+/// every number, and DataFusion expects the positive one from its inputs. This has to
+/// happen here and not above the reader, for the predicates that it evaluates itself.
+fn canonicalize_nans<T: ArrowNativeTypeOp>(values: ScalarBuffer<T>, nan: T) -> ScalarBuffer<T> {
+    // A value that is not equal to itself is a NaN; `is_ne` compares the bits instead.
+    // Not `any`, which stops early and so is not vectorized.
+    #[expect(clippy::eq_op)]
+    let is_other_nan = |v: T| (v != v) & v.is_ne(nan);
+    if !(values.iter()).fold(false, |found, v| found | is_other_nan(*v)) {
+        return values;
+    }
+    let canonical = |v: &T| if is_other_nan(*v) { nan } else { *v };
+    values.iter().map(canonical).collect()
 }
 
 /// Coerce the parquet physical type array to the target type
@@ -1019,6 +1038,78 @@ mod tests {
                 .map(Some)
                 .collect::<Date32Array>();
             assert_eq!(array, &data_date_array);
+        }
+    }
+
+    #[test]
+    fn test_nans_are_canonical() {
+        use crate::arrow::ArrowWriter;
+        use crate::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use crate::file::properties::WriterProperties;
+        use arrow_array::RecordBatch;
+
+        let doubles = [
+            Some(1.5),
+            Some(-f64::NAN),
+            None,
+            Some(f64::NAN),
+            Some(f64::from_bits(f64::NAN.to_bits() | 1)),
+            Some(-0.0),
+            Some(f64::NEG_INFINITY),
+        ];
+        let floats = [Some(-f32::NAN), None, Some(f32::NAN), Some(-0.0), Some(2.0)];
+        let floats = floats.into_iter().cycle().take(doubles.len());
+        let batch = RecordBatch::try_from_iter_with_nullable([
+            (
+                "d",
+                Arc::new(Float64Array::from_iter(doubles)) as ArrayRef,
+                true,
+            ),
+            (
+                "f",
+                Arc::new(Float32Array::from_iter(floats)) as ArrayRef,
+                true,
+            ),
+        ])
+        .unwrap();
+        let bits = |batch: &RecordBatch| -> (Vec<Option<u64>>, Vec<Option<u32>>) {
+            let doubles = batch.column(0).as_primitive::<Float64Type>().iter();
+            let floats = batch.column(1).as_primitive::<Float32Type>().iter();
+            (
+                doubles.map(|v| v.map(f64::to_bits)).collect(),
+                floats.map(|v| v.map(f32::to_bits)).collect(),
+            )
+        };
+        let (mut expected_doubles, mut expected_floats) = bits(&batch);
+        for v in expected_doubles.iter_mut().flatten() {
+            if f64::from_bits(*v).is_nan() {
+                *v = f64::NAN.to_bits();
+            }
+        }
+        for v in expected_floats.iter_mut().flatten() {
+            if f32::from_bits(*v).is_nan() {
+                *v = f32::NAN.to_bits();
+            }
+        }
+
+        for dictionary in [false, true] {
+            let properties = WriterProperties::builder()
+                .set_dictionary_enabled(dictionary)
+                .build();
+            let mut file = vec![];
+            let mut writer =
+                ArrowWriter::try_new(&mut file, batch.schema(), Some(properties)).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            let mut reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(file))
+                .unwrap()
+                .build()
+                .unwrap();
+            let read = reader.next().unwrap().unwrap();
+            assert_eq!(
+                bits(&read),
+                (expected_doubles.clone(), expected_floats.clone())
+            );
         }
     }
 }
