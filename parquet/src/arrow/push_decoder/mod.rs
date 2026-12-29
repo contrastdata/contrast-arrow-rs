@@ -544,7 +544,7 @@ impl ParquetPushDecoder {
     }
 
     /// Returns the ranges that [`Self::try_next_reader`] would ask for next, without evaluating
-    /// a predicate of the [`RowFilter`] or reading any row.
+    /// a predicate of the [`RowFilter`](crate::arrow::arrow_reader::RowFilter) or reading any row.
     ///
     /// Returns no ranges if the decoder can go on without more data, as when its [`PageCache`]
     /// keeps the decoded batches that the next predicate reads; if it is finished; or while
