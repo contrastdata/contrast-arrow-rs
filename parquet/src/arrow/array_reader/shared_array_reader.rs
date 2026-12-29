@@ -26,7 +26,7 @@ use arrow_array::{Array, ArrayRef, BooleanArray, new_empty_array};
 use arrow_buffer::BooleanBufferBuilder;
 use arrow_schema::DataType as ArrowType;
 
-use crate::arrow::array_reader::{ArrayReader, SharedBatches};
+use crate::arrow::array_reader::{ArrayReader, SelectedRows, SharedBatches};
 use crate::arrow::schema::ParquetField;
 use crate::errors::{ParquetError, Result};
 use crate::file::page_cache::{ArrayCache, BatchKey};
@@ -82,18 +82,22 @@ impl Part {
         }
     }
 
-    fn finish(mut self) -> Result<ArrayRef> {
+    /// Its rows, or those `wanted` of them, which are looked up only then if the batch has keys.
+    fn finish(mut self, wanted: Option<&BooleanArray>) -> Result<ArrayRef> {
         let length = self.selected.len();
-        let batch = if length == self.batch.len() {
+        let mut batch = if length == self.batch.len() {
             self.batch
         } else {
             self.batch.slice(self.start, length)
         };
-        if self.rows == length {
-            return unpack(batch);
+        if self.rows != length {
+            let mask = BooleanArray::from(self.selected.finish());
+            batch = arrow_select::filter::filter(&batch, &mask)?;
         }
-        let mask = BooleanArray::from(self.selected.finish());
-        unpack(arrow_select::filter::filter(&batch, &mask)?)
+        if let Some(wanted) = wanted {
+            batch = arrow_select::filter::filter(&batch, wanted)?;
+        }
+        unpack(batch)
     }
 }
 
@@ -222,6 +226,17 @@ impl SharedArrayReader {
         Ok(())
     }
 
+    fn concat(&self, mut arrays: Vec<ArrayRef>) -> Result<ArrayRef> {
+        match arrays.len() {
+            0 => Ok(new_empty_array(self.inner.get_data_type())),
+            1 => Ok(arrays.remove(0)),
+            _ => {
+                let arrays = arrays.iter().map(|array| array.as_ref());
+                Ok(arrow_select::concat::concat(&arrays.collect::<Vec<_>>())?)
+            }
+        }
+    }
+
     /// Reads the next `rows` rows into `inner`; returns how many there were.
     fn read_inner(&mut self, rows: usize) -> Result<usize> {
         if self.inner_position < self.position {
@@ -310,22 +325,27 @@ impl ArrayReader for SharedArrayReader {
             return self.inner.consume_batch();
         }
         self.take_inner()?;
-        let mut parts = std::mem::take(&mut self.parts);
-        match parts.len() {
-            0 => Ok(new_empty_array(self.inner.get_data_type())),
-            1 => parts.remove(0).finish(),
-            _ => {
-                let arrays = parts
-                    .into_iter()
-                    .map(Part::finish)
-                    .collect::<Result<Vec<_>>>()?;
-                let arrays = arrays
-                    .iter()
-                    .map(|array| array.as_ref())
-                    .collect::<Vec<_>>();
-                Ok(arrow_select::concat::concat(&arrays)?)
+        let parts = std::mem::take(&mut self.parts);
+        let parts = parts.into_iter().map(|part| part.finish(None));
+        self.concat(parts.collect::<Result<_>>()?)
+    }
+
+    fn consume_selected(&mut self, selected: &SelectedRows) -> Result<ArrayRef> {
+        if self.parts.is_empty() {
+            return selected.filter(&self.consume_batch()?);
+        }
+        self.take_inner()?;
+        let (mut start, mut arrays) = (0, vec![]);
+        for part in std::mem::take(&mut self.parts) {
+            let wanted = selected.mask().slice(start, part.rows);
+            start += part.rows;
+            match wanted.true_count() {
+                0 => {}
+                count if count == wanted.len() => arrays.push(part.finish(None)?),
+                _ => arrays.push(part.finish(Some(&wanted))?),
             }
         }
+        self.concat(arrays)
     }
 
     fn skip_records(&mut self, num_records: usize) -> Result<usize> {
@@ -572,9 +592,20 @@ mod tests {
                     assert_eq!(done.unwrap(), there as usize);
                     position += there;
                     if rng.random_bool(0.3) {
-                        let batch = reader.consume_batch().unwrap();
+                        let mut expected = std::mem::take(&mut expected);
+                        let batch = if rng.random_bool(0.5) {
+                            reader.consume_batch().unwrap()
+                        } else {
+                            let wanted = [0.0, 0.1, 0.9, 1.0][rng.random_range(0..4)];
+                            let mask = (0..expected.len()).map(|_| rng.random_bool(wanted));
+                            let mask = mask.collect::<Vec<_>>();
+                            let mut keep = mask.iter();
+                            expected.retain(|_| *keep.next().unwrap());
+                            let selected = SelectedRows::new(BooleanArray::from(mask));
+                            reader.consume_selected(&selected).unwrap()
+                        };
                         let batch = batch.as_primitive::<Int32Type>().iter().collect::<Vec<_>>();
-                        assert_eq!(batch, std::mem::take(&mut expected));
+                        assert_eq!(batch, expected);
                     }
                 }
                 let batch = reader.consume_batch().unwrap();
