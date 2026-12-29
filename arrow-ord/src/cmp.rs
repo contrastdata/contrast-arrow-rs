@@ -604,39 +604,43 @@ fn take_bits(v: &dyn AnyDictionaryArray, buffer: BooleanBuffer) -> BooleanBuffer
     array.as_boolean().values().clone()
 }
 
+/// How many results [`collect_bool`] packs at a time before it joins them into a word
+///
+/// With SSE2 or NEON, the compiler turns groups of 16, whose shifts are constants, into
+/// vector comparisons and a mask. With wider vectors it does better on the whole word.
+const GROUP: usize = if cfg!(target_feature = "avx2") {
+    64
+} else {
+    16
+};
+
 /// Invokes `f` with values `0..len` collecting the boolean results into a new `BooleanBuffer`
 ///
 /// This is similar to [`arrow_buffer::MutableBuffer::collect_bool`] but with
 /// the option to efficiently negate the result
 fn collect_bool(len: usize, neg: bool, f: impl Fn(usize) -> bool) -> BooleanBuffer {
     let mut buffer = Vec::with_capacity(ceil(len, 64));
+    let pack = |start: usize, len: usize| {
+        let mut packed = 0;
+        for bit_idx in 0..len {
+            packed |= (f(start + bit_idx) as u64) << bit_idx;
+        }
+        packed
+    };
 
     let chunks = len / 64;
     let remainder = len % 64;
     buffer.extend((0..chunks).map(|chunk| {
         let mut packed = 0;
-        for bit_idx in 0..64 {
-            let i = bit_idx + chunk * 64;
-            packed |= (f(i) as u64) << bit_idx;
+        for group in (0..64).step_by(GROUP) {
+            packed |= pack(chunk * 64 + group, GROUP) << group;
         }
-        if neg {
-            packed = !packed
-        }
-
-        packed
+        if neg { !packed } else { packed }
     }));
 
     if remainder != 0 {
-        let mut packed = 0;
-        for bit_idx in 0..remainder {
-            let i = bit_idx + chunks * 64;
-            packed |= (f(i) as u64) << bit_idx;
-        }
-        if neg {
-            packed = !packed
-        }
-
-        buffer.push(packed);
+        let packed = pack(chunks * 64, remainder);
+        buffer.push(if neg { !packed } else { packed });
     }
     BooleanBuffer::new(buffer.into(), 0, len)
 }
