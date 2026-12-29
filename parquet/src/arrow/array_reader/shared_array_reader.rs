@@ -20,6 +20,8 @@ use std::any::Any;
 use std::ops::Range;
 use std::sync::Arc;
 
+use arrow_array::cast::AsArray;
+use arrow_array::types::UInt8Type;
 use arrow_array::{Array, ArrayRef, BooleanArray, new_empty_array};
 use arrow_buffer::BooleanBufferBuilder;
 use arrow_schema::DataType as ArrowType;
@@ -88,10 +90,32 @@ impl Part {
             self.batch.slice(self.start, length)
         };
         if self.rows == length {
-            return Ok(batch);
+            return unpack(batch);
         }
         let mask = BooleanArray::from(self.selected.finish());
-        Ok(arrow_select::filter::filter(&batch, &mask)?)
+        unpack(arrow_select::filter::filter(&batch, &mask)?)
+    }
+}
+
+/// Whether `batch` has values of `data_type`, or keys of such values that [`unpack`] takes.
+pub(crate) fn is_batch_of(batch: &dyn Array, data_type: &ArrowType) -> bool {
+    match batch.data_type() {
+        ArrowType::Dictionary(key, value) => {
+            **key == ArrowType::UInt8 && value.as_ref() == data_type
+        }
+        other => other == data_type,
+    }
+}
+
+/// The values of a batch that a cache keeps as keys of its few distinct ones.
+fn unpack(batch: ArrayRef) -> Result<ArrayRef> {
+    match batch.as_dictionary_opt::<UInt8Type>() {
+        Some(packed) => Ok(arrow_select::take::take(
+            packed.values(),
+            packed.keys(),
+            None,
+        )?),
+        None => Ok(batch),
     }
 }
 
@@ -139,7 +163,7 @@ impl SharedArrayReader {
             self.key.batch = batch;
             self.looked_up = true;
             self.found = self.cache.get(&self.key).filter(|found| {
-                found.len() == length && found.data_type() == self.inner.get_data_type()
+                found.len() == length && is_batch_of(found, self.inner.get_data_type())
             });
         }
         self.found.clone()
@@ -382,7 +406,6 @@ mod tests {
     use std::sync::Mutex;
 
     use arrow_array::Int32Array;
-    use arrow_array::cast::AsArray;
     use arrow_array::types::Int32Type;
     use rand::{RngExt, SeedableRng, rngs::StdRng};
 

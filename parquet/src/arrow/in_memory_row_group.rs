@@ -16,7 +16,7 @@
 // under the License.
 
 use crate::arrow::ProjectionMask;
-use crate::arrow::array_reader::{RowGroups, SharedBatches};
+use crate::arrow::array_reader::{RowGroups, SharedBatches, is_batch_of};
 use crate::arrow::arrow_reader::RowSelection;
 use crate::column::page::{PageIterator, PageReader};
 use crate::errors::ParquetError;
@@ -457,7 +457,7 @@ impl DecodedBatches {
                 let length = size.min(row_count - batch * size);
                 cache
                     .get(&BatchKey { batch, ..first })
-                    .filter(|array| array.len() == length && array.data_type() == data_type)
+                    .filter(|array| array.len() == length && is_batch_of(array, data_type))
                     .map(Some)
             })
             .collect::<Option<Vec<_>>>()?;

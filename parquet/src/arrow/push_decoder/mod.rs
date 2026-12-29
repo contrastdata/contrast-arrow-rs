@@ -1050,7 +1050,11 @@ mod test {
     use arrow::compute::kernels::cmp::{gt, lt};
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int64Type;
-    use arrow_array::{ArrayRef, BooleanArray, Int64Array, RecordBatch, StringViewArray};
+    use arrow_array::types::UInt8Type;
+    use arrow_array::{
+        ArrayRef, BooleanArray, DictionaryArray, Int64Array, RecordBatch, StringViewArray,
+        UInt8Array,
+    };
     use arrow_buffer::BooleanBuffer;
     use arrow_select::concat::concat_batches;
     use bytes::Bytes;
@@ -3412,9 +3416,18 @@ mod test {
                         }
                     }
                 }
-                let (rows, requested) = decode(Some(&kept), policy, &filter);
-                assert_eq!(rows, expected, "{policy:?}");
-                assert_eq!(requested.is_empty(), complete, "{policy:?}");
+                for packed in [false, true] {
+                    if packed {
+                        for batch in kept.0.lock().unwrap().values_mut() {
+                            let keys = UInt8Array::from_iter_values(0..batch.len() as u8);
+                            let values = Arc::clone(batch);
+                            *batch = Arc::new(DictionaryArray::<UInt8Type>::new(keys, values));
+                        }
+                    }
+                    let (rows, requested) = decode(Some(&kept), policy, &filter);
+                    assert_eq!(rows, expected, "{policy:?} {packed}");
+                    assert_eq!(requested.is_empty(), complete, "{policy:?} {packed}");
+                }
             }
         }
     }

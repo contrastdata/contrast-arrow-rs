@@ -81,7 +81,8 @@ pub struct BatchKey {
 /// read of the same rows neither decompresses nor decodes them again.
 ///
 /// The cache must give a batch only for the file, at the version, whose bytes the reader reads.
-/// A reader ignores a batch of another data type or length than it would decode.
+/// A reader ignores a batch of another data type or length than it would decode, but takes a
+/// dictionary with `UInt8` keys in place of its values.
 #[cfg(feature = "arrow")]
 pub trait ArrayCache: Send + Sync + Debug {
     /// The batch under `key`.
