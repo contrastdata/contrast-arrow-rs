@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::arrow::array_reader::{ArrayReader, read_records, skip_records};
+use crate::arrow::array_reader::{ArrayReader, SelectedRows, read_records, skip_records};
 use crate::arrow::buffer::view_buffer::ViewBuffer;
 use crate::arrow::decoder::{DeltaByteArrayDecoder, DictIndexDecoder};
 use crate::arrow::record_reader::GenericRecordReader;
@@ -34,6 +34,7 @@ use arrow_data::{ByteView, MAX_INLINE_VIEW_LEN};
 use arrow_schema::DataType as ArrowType;
 use bytes::Bytes;
 use std::any::Any;
+use std::sync::Arc;
 
 /// Returns an [`ArrayReader`] that decodes the provided byte array column to view types.
 ///
@@ -96,6 +97,16 @@ impl ByteViewArrayReader {
             record_reader,
         }
     }
+
+    /// Takes the values read and their validity, and keeps their levels.
+    fn consume_values(&mut self) -> (ViewBuffer, Option<Buffer>) {
+        let buffer = self.record_reader.consume_record_data();
+        let null_buffer = self.record_reader.consume_compact_bitmap();
+        self.def_levels_buffer = self.record_reader.consume_def_levels();
+        self.rep_levels_buffer = self.record_reader.consume_rep_levels();
+        self.record_reader.reset();
+        (buffer, null_buffer)
+    }
 }
 
 impl ArrayReader for ByteViewArrayReader {
@@ -112,15 +123,17 @@ impl ArrayReader for ByteViewArrayReader {
     }
 
     fn consume_batch(&mut self) -> Result<ArrayRef> {
-        let buffer = self.record_reader.consume_record_data();
-        let null_buffer = self.record_reader.consume_compact_bitmap();
-        self.def_levels_buffer = self.record_reader.consume_def_levels();
-        self.rep_levels_buffer = self.record_reader.consume_rep_levels();
-        self.record_reader.reset();
+        let (buffer, null_buffer) = self.consume_values();
+        Ok(buffer.into_array(null_buffer, &self.data_type))
+    }
 
-        let array = buffer.into_array(null_buffer, &self.data_type);
+    fn expect_selection(&mut self) {
+        self.record_reader.values_mut().keep_keys();
+    }
 
-        Ok(array)
+    fn consume_selected(&mut self, selected: &SelectedRows) -> Result<ArrayRef> {
+        let (buffer, null_buffer) = self.consume_values();
+        buffer.into_selected_array(null_buffer, &self.data_type, selected)
     }
 
     fn skip_records(&mut self, num_records: usize) -> Result<usize> {
@@ -142,7 +155,7 @@ impl ArrayReader for ByteViewArrayReader {
 
 /// A [`ColumnValueDecoder`] for variable length byte arrays
 struct ByteViewArrayColumnValueDecoder {
-    dict: Option<ViewBuffer>,
+    dict: Option<Arc<ViewBuffer>>,
     decoder: Option<ByteViewArrayDecoder>,
     validate_utf8: bool,
 }
@@ -181,7 +194,7 @@ impl ColumnValueDecoder for ByteViewArrayColumnValueDecoder {
         let mut decoder =
             ByteViewArrayDecoderPlain::new(buf, num_values, Some(num_values), self.validate_utf8);
         decoder.read(&mut buffer, usize::MAX)?;
-        self.dict = Some(buffer);
+        self.dict = Some(Arc::new(buffer));
         Ok(())
     }
 
@@ -217,7 +230,7 @@ impl ColumnValueDecoder for ByteViewArrayColumnValueDecoder {
             .as_mut()
             .ok_or_else(|| general_err!("no decoder set"))?;
 
-        decoder.skip(num_values, self.dict.as_ref())
+        decoder.skip(num_values, self.dict.as_deref())
     }
 }
 
@@ -271,14 +284,20 @@ impl ByteViewArrayDecoder {
         &mut self,
         out: &mut ViewBuffer,
         len: usize,
-        dict: Option<&ViewBuffer>,
+        dict: Option<&Arc<ViewBuffer>>,
     ) -> Result<usize> {
+        if !matches!(self, ByteViewArrayDecoder::Dictionary(_)) {
+            out.look_up_keys();
+        }
         match self {
             ByteViewArrayDecoder::Plain(d) => d.read(out, len),
             ByteViewArrayDecoder::Dictionary(d) => {
                 let dict = dict
                     .ok_or_else(|| general_err!("dictionary required for dictionary encoding"))?;
-                d.read(out, dict, len)
+                match out.keys_of(dict) {
+                    Some(keys) => d.read_keys(keys, dict.views.len(), len),
+                    None => d.read(out, dict, len),
+                }
             }
             ByteViewArrayDecoder::DeltaLength(d) => d.read(out, len),
             ByteViewArrayDecoder::DeltaByteArray(d) => d.read(out, len),
@@ -583,6 +602,26 @@ impl ByteViewArrayDecoderDictionary {
             return Err(general_err!("invalid key={} for dictionary", key));
         }
         Ok(read)
+    }
+
+    /// Reads the next up to `len` indexes into a dictionary of `values` values, at most 65536,
+    /// to `output`.
+    fn read_keys(&mut self, output: &mut Vec<u16>, values: usize, len: usize) -> Result<usize> {
+        output.reserve(len);
+        self.decoder.read_runs(len, |keys, repeats| {
+            // A negative key is a large one. Without a branch per key, as invalid ones are rare.
+            let invalid = |key: i32| key as u32 as usize >= values;
+            if keys.iter().fold(false, |any, &key| any | invalid(key)) {
+                let key = keys.iter().find(|&&key| invalid(key)).unwrap_or(&0);
+                return Err(general_err!("invalid key={} for dictionary", key));
+            }
+            if repeats > 1 {
+                output.resize(output.len() + repeats, keys[0] as u16);
+            } else {
+                output.extend(keys.iter().map(|&key| key as u16));
+            }
+            Ok(())
+        })
     }
 
     fn skip(&mut self, dict: &ViewBuffer, to_skip: usize) -> Result<usize> {
@@ -993,5 +1032,159 @@ mod tests {
 
         decoder.read(&mut view_buffer, 1).unwrap();
         assert_eq!(view_buffer.buffers.len(), 1);
+    }
+
+    /// A mask selects the same rows however their pages are encoded: of one dictionary, of the
+    /// dictionaries of several row groups in one batch, and of a dictionary given up for plain
+    /// pages, with nulls and without.
+    #[test]
+    fn masks_select_values_kept_as_keys() {
+        use crate::arrow::ArrowWriter;
+        use crate::arrow::arrow_reader::{
+            ParquetRecordBatchReaderBuilder, RowSelection, RowSelectionPolicy,
+        };
+        use crate::file::properties::WriterProperties;
+        use arrow_array::{ArrayRef, BinaryViewArray, BooleanArray, RecordBatch};
+
+        const ROWS: usize = 6000;
+        let value = |row: usize, distinct: usize| {
+            let key = (row * 7919) % distinct;
+            match key % 3 {
+                0 => format!("{key}"),
+                1 => format!("value {key}, too long to be inlined"),
+                // Another in each part of the rows.
+                _ => format!("part {} of {key}", row / 1000),
+            }
+        };
+        let nullable = |row: usize, distinct: usize| {
+            // Whole pages of nulls, then every fifth.
+            (!(500..1100).contains(&row) && !row.is_multiple_of(5)).then(|| value(row, distinct))
+        };
+        let strings = |distinct| -> ArrayRef {
+            Arc::new(StringViewArray::from_iter_values(
+                (0..ROWS).map(|row| value(row, distinct)),
+            ))
+        };
+        let batch = RecordBatch::try_from_iter_with_nullable([
+            ("few", strings(5), false),
+            ("many", strings(5000), false),
+            (
+                "nulls",
+                Arc::new(StringViewArray::from_iter(
+                    (0..ROWS).map(|row| nullable(row, 40)),
+                )) as ArrayRef,
+                true,
+            ),
+            (
+                "binary",
+                Arc::new(BinaryViewArray::from_iter(
+                    (0..ROWS).map(|row| nullable(row, 300).map(String::into_bytes)),
+                )) as ArrayRef,
+                true,
+            ),
+        ])
+        .unwrap();
+        for group_rows in [ROWS, 1500] {
+            let properties = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(group_rows))
+                .set_data_page_row_count_limit(250)
+                .set_write_batch_size(50)
+                // Holds the few values and those with nulls, but not the many.
+                .set_dictionary_page_size_limit(16 << 10)
+                .build();
+            let mut file = vec![];
+            let mut writer =
+                ArrowWriter::try_new(&mut file, batch.schema(), Some(properties)).unwrap();
+            writer.write(&batch).unwrap();
+            let metadata = writer.close().unwrap();
+            assert_eq!(metadata.num_row_groups(), ROWS.div_ceil(group_rows));
+            let file = Bytes::from(file);
+            for every in [1, 2, 13, 400] {
+                for batch_size in [1, 64, 8192] {
+                    let mask = BooleanArray::from_iter(
+                        (0..ROWS).map(|row| Some((row * 31 + row / 700) % every == 0)),
+                    );
+                    let read = ParquetRecordBatchReaderBuilder::try_new(file.clone())
+                        .unwrap()
+                        .with_row_selection(RowSelection::from_filters(std::slice::from_ref(&mask)))
+                        .with_row_selection_policy(RowSelectionPolicy::Mask)
+                        .with_batch_size(batch_size)
+                        .build()
+                        .unwrap()
+                        .collect::<Result<Vec<_>, _>>()
+                        .unwrap();
+                    for column in read.iter().flat_map(|batch| batch.columns()) {
+                        column.to_data().validate_full().unwrap();
+                    }
+                    let read = arrow_select::concat::concat_batches(&batch.schema(), &read);
+                    let expected = arrow_select::filter::filter_record_batch(&batch, &mask);
+                    assert_eq!(
+                        read.unwrap(),
+                        expected.unwrap(),
+                        "{group_rows} {every} {batch_size}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keys_are_kept_until_other_values_are_read() {
+        let dictionary = |values: &[&str]| {
+            let mut dictionary = ViewBuffer::with_capacity(0);
+            for value in values {
+                let block = dictionary.append_block(Buffer::from(value.as_bytes()));
+                dictionary.views.push(make_view(value.as_bytes(), block, 0));
+            }
+            Arc::new(dictionary)
+        };
+        let page = |keys: &[u8]| {
+            // Each key as a run of one, of the width of a byte.
+            let runs = keys.iter().flat_map(|&key| [1 << 1, key]);
+            let data = std::iter::once(8).chain(runs).collect::<Vec<u8>>();
+            ByteViewArrayDecoder::new(
+                Encoding::RLE_DICTIONARY,
+                data.into(),
+                keys.len(),
+                Some(keys.len()),
+                true,
+            )
+            .unwrap()
+        };
+        let first = dictionary(&["a", "the second value, not inlined"]);
+        let second = dictionary(&["the third value, not inlined"]);
+
+        let mut values = ViewBuffer::with_capacity(0);
+        values.keep_keys();
+        assert_eq!(page(&[1, 0]).read(&mut values, 2, Some(&first)).unwrap(), 2);
+        assert_eq!(page(&[0]).read(&mut values, 1, Some(&first)).unwrap(), 1);
+        assert!(values.views.is_empty());
+        assert_eq!(page(&[0]).read(&mut values, 1, Some(&second)).unwrap(), 1);
+        assert_eq!(values.views.len(), 4);
+        let array = values.into_array(None, &ArrowType::Utf8View);
+        assert_eq!(
+            array.as_any().downcast_ref::<StringViewArray>().unwrap(),
+            &StringViewArray::from(vec![
+                "the second value, not inlined",
+                "a",
+                "a",
+                "the third value, not inlined"
+            ])
+        );
+
+        // A key past the dictionary is an error, as when it is looked up at once.
+        for keep in [false, true] {
+            let mut values = ViewBuffer::with_capacity(0);
+            if keep {
+                values.keep_keys();
+            }
+            let error = page(&[1, 2])
+                .read(&mut values, 2, Some(&first))
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "Parquet error: invalid key=2 for dictionary"
+            );
+        }
     }
 }

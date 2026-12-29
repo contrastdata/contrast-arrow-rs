@@ -89,6 +89,15 @@ impl ArrayReader for StructArrayReader {
         Ok(read.unwrap_or(0))
     }
 
+    fn expect_selection(&mut self) {
+        // Otherwise `consume_selected` consumes all rows of the children.
+        if !self.nullable {
+            for child in &mut self.children {
+                child.expect_selection();
+            }
+        }
+    }
+
     fn consume_selected(&mut self, selected: &SelectedRows) -> Result<ArrayRef> {
         let DataType::Struct(fields) = &self.data_type else {
             return selected.filter(&self.consume_batch()?);
