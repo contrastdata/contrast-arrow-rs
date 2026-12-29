@@ -43,24 +43,40 @@ pub struct CacheKey {
     pub batch_id: BatchID,
 }
 
-fn get_array_memory_size_for_cache(array: &ArrayRef) -> usize {
+/// The bytes that `array` takes, or more: string views share their buffers with
+/// those of other batches, which this charges to each of them.
+fn retained_size(array: &ArrayRef) -> usize {
     match array.data_type() {
-        // TODO: this is temporary workaround. It's very difficult to measure the actual memory usage of one StringViewArray,
-        // because the underlying buffer is shared with multiple StringViewArrays.
         DataType::Utf8View => {
             use arrow_array::cast::AsArray;
             let array = array.as_string_view();
-            array.len() * 16 + array.total_buffer_bytes_used() + std::mem::size_of_val(array)
+            let buffers = array.data_buffers().iter().map(|b| b.len()).sum::<usize>();
+            array.len() * 16 + buffers + std::mem::size_of_val(array)
         }
         _ => array.get_array_memory_size(),
+    }
+}
+
+/// As [`retained_size`], but charges string views at most the bytes of their
+/// own strings. This walks every view.
+fn counted_size(array: &ArrayRef) -> usize {
+    let retained = retained_size(array);
+    match array.data_type() {
+        DataType::Utf8View => {
+            use arrow_array::cast::AsArray;
+            let array = array.as_string_view();
+            let used =
+                array.len() * 16 + array.total_buffer_bytes_used() + std::mem::size_of_val(array);
+            used.min(retained)
+        }
+        _ => retained,
     }
 }
 
 #[derive(Debug)]
 struct CacheEntry {
     array: ArrayRef,
-    // Sizing a string view array walks every view. Reuse the admission
-    // charge when evicting the batch instead of walking it under the lock.
+    // The bytes charged for the batch, which its eviction gives back.
     size: usize,
 }
 
@@ -78,6 +94,10 @@ pub struct RowGroupCache {
     max_cache_bytes: usize,
     /// Current cache size in bytes
     current_cache_size: usize,
+    /// Whether batches are charged their [`counted_size`]. Counting the strings
+    /// of every batch costs as much as a cheap predicate, so batches are charged
+    /// their [`retained_size`] until those charges reach the limit.
+    counted: bool,
 }
 
 impl RowGroupCache {
@@ -88,15 +108,24 @@ impl RowGroupCache {
             batch_size,
             max_cache_bytes,
             current_cache_size: 0,
+            counted: false,
         }
     }
 
     /// Inserts an array into the cache for the given column and starting row ID
     /// Returns true if the array was inserted, false if it would exceed the cache size limit
     pub fn insert(&mut self, column_idx: usize, batch_id: BatchID, array: ArrayRef) -> bool {
-        let array_size = get_array_memory_size_for_cache(&array);
+        let mut array_size = if self.counted {
+            counted_size(&array)
+        } else {
+            retained_size(&array)
+        };
 
         // Check if adding this array would exceed the cache size limit
+        if !self.counted && self.current_cache_size + array_size > self.max_cache_bytes {
+            self.count();
+            array_size = counted_size(&array);
+        }
         if self.current_cache_size + array_size > self.max_cache_bytes {
             return false; // Cache is full, don't insert
         }
@@ -116,6 +145,16 @@ impl RowGroupCache {
         assert!(existing.is_none());
         self.current_cache_size += array_size;
         true
+    }
+
+    /// Charges the batches held, and those to come, their [`counted_size`].
+    fn count(&mut self) {
+        self.counted = true;
+        self.current_cache_size = 0;
+        for entry in self.cache.values_mut() {
+            entry.size = counted_size(&entry.array);
+            self.current_cache_size += entry.size;
+        }
     }
 
     /// Retrieves a cached array for the given column and row ID
@@ -186,7 +225,7 @@ mod tests {
             None,
             Some("a value stored out of line"),
         ]));
-        let size = get_array_memory_size_for_cache(&array);
+        let size = counted_size(&array);
         let mut cache = RowGroupCache::new(3, size);
         let first = BatchID { val: 0 };
         let next = BatchID { val: 1 };
@@ -196,6 +235,46 @@ mod tests {
         assert_eq!(cache.current_cache_size, 0);
         assert!(cache.insert(0, next, array));
         assert_eq!(cache.current_cache_size, size);
+    }
+
+    #[test]
+    fn strings_are_counted_once_their_shared_buffers_reach_the_limit() {
+        use arrow_array::StringViewArray;
+        let strings =
+            StringViewArray::from_iter_values((0..30).map(|i| format!("out of line {i:02}")));
+        let batches: Vec<ArrayRef> = (0..3)
+            .map(|i| Arc::new(strings.slice(10 * i, 10)) as ArrayRef)
+            .collect();
+        let counted: Vec<usize> = batches.iter().map(counted_size).collect();
+        let retained = retained_size(&batches[0]);
+        assert!(counted[0] < retained);
+
+        // Two batches fit by their strings, not by the buffer that they share.
+        let limit = counted[0] + counted[1];
+        assert!(retained <= limit && limit < 2 * retained);
+        let mut cache = RowGroupCache::new(10, limit);
+        let id = |val| BatchID { val };
+        assert!(cache.insert(0, id(0), batches[0].clone()));
+        assert_eq!((cache.counted, cache.current_cache_size), (false, retained));
+        assert!(cache.insert(0, id(1), batches[1].clone()));
+        assert_eq!((cache.counted, cache.current_cache_size), (true, limit));
+        assert!(!cache.insert(0, id(2), batches[2].clone()));
+        assert!(cache.remove(0, id(0)));
+        assert_eq!(cache.current_cache_size, counted[1]);
+        assert!(cache.insert(0, id(2), batches[2].clone()));
+        assert_eq!(cache.current_cache_size, counted[1] + counted[2]);
+    }
+
+    #[test]
+    fn repeated_strings_are_charged_no_more_than_their_buffers() {
+        use arrow_array::StringViewArray;
+        use arrow_array::builder::StringViewBuilder;
+        let mut builder = StringViewBuilder::new().with_deduplicate_strings();
+        (0..100).for_each(|_| builder.append_value("a value stored out of line"));
+        let strings: StringViewArray = builder.finish();
+        assert!(strings.total_buffer_bytes_used() > 26);
+        let array: ArrayRef = Arc::new(strings);
+        assert_eq!(counted_size(&array), retained_size(&array));
     }
 
     #[test]
