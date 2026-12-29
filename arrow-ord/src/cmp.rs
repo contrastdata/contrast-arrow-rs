@@ -435,12 +435,34 @@ fn eq_inline_scalar(
     if needle_len > MAX_LOW_HALF_LEN {
         return None;
     }
+    if needle_len == 0 {
+        // The low 32 bits hold the length, sufficient for an empty scalar.
+        return Some(pack_view_eq(values, negate, |view| view as u32 == 0));
+    }
     let significant = u64::MAX >> (32 - needle_len * 8);
     let needle = needle as u64 & significant;
-    Some(collect_bool(values.len(), negate, |idx| {
-        let view = unsafe { *values.get_unchecked(idx) };
+    Some(pack_view_eq(values, negate, |view| {
         view as u64 & significant == needle
     }))
+}
+
+/// Pack 16 comparisons at a time so the compiler can unroll the inner loop
+/// and use constant shifts. Negate each finished word for inequality.
+fn pack_view_eq(values: &[u128], negate: bool, test: impl Fn(u128) -> bool) -> BooleanBuffer {
+    let (chunks, tail) = values.as_chunks::<16>();
+    let mut words = Vec::with_capacity(ceil(values.len(), 16));
+    let pack = |group: &[u128]| {
+        let mut bits = 0u16;
+        for (i, &view) in group.iter().enumerate() {
+            bits |= (test(view) as u16) << i;
+        }
+        (if negate { !bits } else { bits }).to_le()
+    };
+    words.extend(chunks.iter().map(|group| pack(group)));
+    if !tail.is_empty() {
+        words.push(pack(tail));
+    }
+    BooleanBuffer::new(words.into(), 0, values.len())
 }
 
 /// Perform a potentially vectored `op` on the provided `ArrayOrd`
@@ -1209,6 +1231,41 @@ mod tests {
             matches!(err, ArrowError::InvalidArgumentError(_)),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn test_short_view_scalar_word_boundaries() {
+        use arrow_array::{BinaryViewArray, StringViewArray};
+        let cases = [
+            Some("other"),
+            Some(""),
+            Some("x"),
+            Some("é"),
+            Some("abc"),
+            Some("abcd"),
+            Some("abcde"),
+            Some("an external string"),
+            Some("\0"),
+            None,
+        ];
+        let data: Vec<_> = cases.into_iter().cycle().take(137).collect();
+        let text = StringViewArray::from(data.clone());
+        let binary = BinaryViewArray::from_iter(data.iter().map(|v| v.map(str::as_bytes)));
+        for needle in cases.into_iter().flatten() {
+            let t = StringViewArray::new_scalar(needle);
+            let b = BinaryViewArray::new_scalar(needle.as_bytes());
+            for len in [0, 1, 7, 8, 15, 16, 31, 32, 63, 64, 65, 127, 128, 129] {
+                let a = text.slice(3, len);
+                let bytes = binary.slice(3, len);
+                let input = &data[3..3 + len];
+                let equal = BooleanArray::from_iter(input.iter().map(|v| v.map(|s| s == needle)));
+                let unequal = BooleanArray::from_iter(input.iter().map(|v| v.map(|s| s != needle)));
+                assert_eq!(eq(&a, &t).unwrap(), equal);
+                assert_eq!(neq(&t, &a).unwrap(), unequal);
+                assert_eq!(eq(&b, &bytes).unwrap(), equal);
+                assert_eq!(neq(&bytes, &b).unwrap(), unequal);
+            }
+        }
     }
 
     #[test]
