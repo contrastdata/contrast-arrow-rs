@@ -175,6 +175,32 @@ impl Buffer {
         unsafe { Buffer::build_with_arguments(ptr, len, Deallocation::Custom(owner, len)) }
     }
 
+    /// The owner given to [`Self::from_custom_allocation`]; `None` if this crate allocated the
+    /// memory.
+    ///
+    /// Whoever shares a buffer can keep more about its contents in the owner, for those who read
+    /// the buffer later. A slice has the owner of the whole buffer.
+    ///
+    /// ```
+    /// # use std::any::Any;
+    /// # use std::ptr::NonNull;
+    /// # use std::sync::Arc;
+    /// # use arrow_buffer::Buffer;
+    /// struct Named(Vec<u8>, &'static str);
+    ///
+    /// let owner = Arc::new(Named(vec![1, 2, 3], "counts"));
+    /// let start = NonNull::from(owner.0.as_slice()).cast();
+    /// // SAFETY: the owner keeps the bytes where they are.
+    /// let buffer = unsafe { Buffer::from_custom_allocation(start, 3, owner) };
+    ///
+    /// let owner: &dyn Any = buffer.slice(1).owner().unwrap();
+    /// assert_eq!(owner.downcast_ref::<Named>().unwrap().1, "counts");
+    /// assert!(Buffer::from(vec![1u8]).owner().is_none());
+    /// ```
+    pub fn owner(&self) -> Option<&dyn Allocation> {
+        self.data.owner()
+    }
+
     /// Auxiliary method to create a new Buffer
     unsafe fn build_with_arguments(
         ptr: NonNull<u8>,

@@ -18,6 +18,7 @@
 //! Defines the low-level [`Allocation`] API for shared memory regions
 
 use std::alloc::Layout;
+use std::any::Any;
 use std::fmt::{Debug, Formatter};
 use std::panic::RefUnwindSafe;
 use std::sync::Arc;
@@ -28,9 +29,11 @@ pub use alignment::ALIGNMENT;
 
 /// The owner of an allocation.
 /// The trait implementation is responsible for dropping the allocations once no more references exist.
-pub trait Allocation: RefUnwindSafe + Send + Sync {}
+///
+/// [`Buffer::owner`](crate::Buffer::owner) returns it, as [`Any`] so that it can be downcast.
+pub trait Allocation: Any + RefUnwindSafe + Send + Sync {}
 
-impl<T: RefUnwindSafe + Send + Sync> Allocation for T {}
+impl<T: Any + RefUnwindSafe + Send + Sync> Allocation for T {}
 
 /// Mode of deallocating memory regions
 pub(crate) enum Deallocation {

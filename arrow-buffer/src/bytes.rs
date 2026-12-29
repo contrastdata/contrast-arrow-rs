@@ -23,7 +23,7 @@ use core::slice;
 use std::ptr::NonNull;
 use std::{fmt::Debug, fmt::Formatter};
 
-use crate::alloc::Deallocation;
+use crate::alloc::{Allocation, Deallocation};
 use crate::buffer::dangling_ptr;
 #[cfg(feature = "pool")]
 use crate::{MemoryPool, TrackedReservation};
@@ -101,6 +101,14 @@ impl Bytes {
             // we only know the size of the custom allocation
             // its underlying capacity might be larger
             Deallocation::Custom(_, size) => size,
+        }
+    }
+
+    /// The owner of the region, if it was allocated by a different allocator.
+    pub(crate) fn owner(&self) -> Option<&dyn Allocation> {
+        match &self.deallocation {
+            Deallocation::Standard(_) => None,
+            Deallocation::Custom(owner, _) => Some(owner.as_ref()),
         }
     }
 
