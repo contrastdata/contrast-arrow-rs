@@ -119,6 +119,11 @@ pub trait ArrayReader: Send {
     /// into an arrow array and return it.
     fn consume_batch(&mut self) -> Result<ArrayRef>;
 
+    /// Says that the rows read from here on will be consumed by [`Self::consume_selected`], so
+    /// that work on values that may not be selected is best left until then. Holds until they
+    /// are consumed, in whichever way.
+    fn expect_selection(&mut self) {}
+
     /// Like [`Self::consume_batch`], but returns only the `selected` ones of the rows.
     ///
     /// The levels are those of all rows, or none.

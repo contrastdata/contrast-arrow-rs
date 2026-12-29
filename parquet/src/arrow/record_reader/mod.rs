@@ -208,6 +208,11 @@ where
         self.values.take().unwrap_or_else(|| V::with_capacity(0))
     }
 
+    /// The buffer that the next values are read into.
+    pub(crate) fn values_mut(&mut self) -> &mut V {
+        self.values.get_or_insert_with(|| V::with_capacity(0))
+    }
+
     /// Reset state of record reader.
     /// Should be called after consuming data, e.g. `consume_rep_levels`,
     /// `consume_rep_levels`, `consume_record_data` and `consume_compact_bitmap`.

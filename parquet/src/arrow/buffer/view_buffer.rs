@@ -15,9 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::arrow::array_reader::SelectedRows;
 use crate::arrow::record_reader::buffer::ValuesBuffer;
-use crate::errors::Result;
-use arrow_array::{ArrayRef, BinaryViewArray, StringViewArray};
+use crate::errors::{ParquetError, Result};
+use arrow_array::cast::AsArray;
+use arrow_array::types::UInt16Type;
+use arrow_array::{Array, ArrayRef, BinaryViewArray, StringViewArray, UInt16Array};
 use arrow_buffer::{Buffer, NullBuffer, ScalarBuffer};
 use arrow_schema::DataType as ArrowType;
 use std::sync::Arc;
@@ -31,6 +34,19 @@ use std::sync::Arc;
 pub struct ViewBuffer {
     pub views: Vec<u128>,
     pub buffers: Vec<Buffer>,
+    /// Whether to keep the keys of dictionary encoded values rather than look their views up,
+    /// as most of the values will not be wanted.
+    keep_keys: bool,
+    /// The values, if they are kept as keys; `views` and `buffers` are then empty.
+    keys: Option<DictionaryKeys>,
+}
+
+/// Values of one dictionary, by their keys.
+#[derive(Debug)]
+struct DictionaryKeys {
+    /// Each less than the length of `dictionary`, which is not empty.
+    keys: Vec<u16>,
+    dictionary: Arc<ViewBuffer>,
 }
 
 impl ViewBuffer {
@@ -38,8 +54,73 @@ impl ViewBuffer {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             views: Vec::with_capacity(capacity),
-            buffers: Vec::new(),
+            ..Self::default()
         }
+    }
+
+    /// Keeps the keys of the dictionary encoded values read from here on, while all values are
+    /// of one dictionary.
+    pub fn keep_keys(&mut self) {
+        self.keep_keys = true;
+    }
+
+    /// The keys to append values of `dictionary` to, if they are to be kept as such. Otherwise
+    /// any keys kept have been looked up, and `views` is to be appended to.
+    pub fn keys_of(&mut self, dictionary: &Arc<ViewBuffer>) -> Option<&mut Vec<u16>> {
+        let same = match &self.keys {
+            Some(kept) => Arc::ptr_eq(&kept.dictionary, dictionary),
+            None => {
+                self.keep_keys
+                    && self.views.is_empty()
+                    && self.buffers.is_empty()
+                    && (1..=1 << 16).contains(&dictionary.views.len())
+            }
+        };
+        if !same {
+            self.look_up_keys();
+            return None;
+        }
+        let kept = self.keys.get_or_insert_with(|| DictionaryKeys {
+            keys: Vec::new(),
+            dictionary: Arc::clone(dictionary),
+        });
+        Some(&mut kept.keys)
+    }
+
+    /// Turns any keys kept into views.
+    pub fn look_up_keys(&mut self) {
+        if let Some(DictionaryKeys { keys, dictionary }) = self.keys.take() {
+            self.set_values(&keys, &dictionary);
+        }
+    }
+
+    /// The values are those of `keys` in `dictionary`.
+    fn set_values(&mut self, keys: &[u16], dictionary: &ViewBuffer) {
+        let views = dictionary.views.as_slice();
+        self.views.clear();
+        self.views
+            .extend(keys.iter().map(|&key| views[usize::from(key)]));
+        self.buffers.clone_from(&dictionary.buffers);
+    }
+
+    /// Like [`Self::into_array`], but only the `selected` ones of the values. Those kept as keys
+    /// are looked up after the others are gone.
+    pub fn into_selected_array(
+        mut self,
+        null_buffer: Option<Buffer>,
+        data_type: &ArrowType,
+        selected: &SelectedRows,
+    ) -> Result<ArrayRef> {
+        let Some(DictionaryKeys { keys, dictionary }) = self.keys.take() else {
+            return selected.filter(&self.into_array(null_buffer, data_type));
+        };
+        let nulls = null_buffer.and_then(|b| NullBuffer::from_unsliced_buffer(b, keys.len()));
+        let keys = selected.filter(&UInt16Array::try_new(keys.into(), nulls)?)?;
+        let keys = keys
+            .as_primitive_opt::<UInt16Type>()
+            .ok_or_else(|| general_err!("filtered dictionary keys are of another type"))?;
+        self.set_values(keys.values(), &dictionary);
+        Ok(self.array_with(keys.nulls().cloned(), data_type))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -53,10 +134,15 @@ impl ViewBuffer {
     }
 
     /// Converts this into an [`ArrayRef`] with the provided `data_type` and `null_buffer`
-    pub fn into_array(self, null_buffer: Option<Buffer>, data_type: &ArrowType) -> ArrayRef {
+    pub fn into_array(mut self, null_buffer: Option<Buffer>, data_type: &ArrowType) -> ArrayRef {
+        self.look_up_keys();
         let len = self.views.len();
-        let views = ScalarBuffer::from(self.views);
         let nulls = null_buffer.and_then(|b| NullBuffer::from_unsliced_buffer(b, len));
+        self.array_with(nulls, data_type)
+    }
+
+    fn array_with(self, nulls: Option<NullBuffer>, data_type: &ArrowType) -> ArrayRef {
+        let views = ScalarBuffer::from(self.views);
         let buffers = self.buffers.into();
         match data_type {
             ArrowType::Utf8View => {
@@ -78,7 +164,12 @@ impl ValuesBuffer for ViewBuffer {
     }
 
     fn reserve_exact(&mut self, additional: usize) {
-        self.views.reserve_exact(additional);
+        match &mut self.keys {
+            Some(kept) => kept.keys.reserve_exact(additional),
+            // Which of the two is appended to shows once the encoding of the values does.
+            None if self.keep_keys && self.views.is_empty() => {}
+            None => self.views.reserve_exact(additional),
+        }
     }
 
     fn pad_nulls(
@@ -88,8 +179,14 @@ impl ValuesBuffer for ViewBuffer {
         levels_read: usize,
         valid_mask: &[u8],
     ) -> Result<()> {
-        self.views
-            .pad_nulls(read_offset, values_read, levels_read, valid_mask)
+        match &mut self.keys {
+            Some(kept) => kept
+                .keys
+                .pad_nulls(read_offset, values_read, levels_read, valid_mask),
+            None => self
+                .views
+                .pad_nulls(read_offset, values_read, levels_read, valid_mask),
+        }
     }
 }
 
