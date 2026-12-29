@@ -101,13 +101,26 @@ impl Part {
     }
 }
 
-/// Whether `batch` has values of `data_type`, or keys of such values that [`unpack`] takes.
-pub(crate) fn is_batch_of(batch: &dyn Array, data_type: &ArrowType) -> bool {
+/// `batch` with values of `data_type`, or keys of such values that [`unpack`] takes; `None` if it
+/// has others. Strings are also batches of the bytes they are made of, which takes no copy.
+pub(crate) fn batch_of(batch: ArrayRef, data_type: &ArrowType) -> Option<ArrayRef> {
+    let is_wanted = |found: &ArrowType| found == data_type;
+    let is_string =
+        |found: &ArrowType| *found == ArrowType::Utf8View && *data_type == ArrowType::BinaryView;
+    let bytes = |strings: &ArrayRef| -> ArrayRef {
+        Arc::new(strings.as_string_view().clone().to_binary_view())
+    };
     match batch.data_type() {
-        ArrowType::Dictionary(key, value) => {
-            **key == ArrowType::UInt8 && value.as_ref() == data_type
+        found if is_wanted(found) => Some(batch),
+        found if is_string(found) => Some(bytes(&batch)),
+        ArrowType::Dictionary(key, values) if **key == ArrowType::UInt8 => {
+            if is_wanted(values) {
+                return Some(batch);
+            }
+            let packed = batch.as_dictionary::<UInt8Type>();
+            is_string(values).then(|| Arc::new(packed.with_values(bytes(packed.values()))) as _)
         }
-        other => other == data_type,
+        _ => None,
     }
 }
 
@@ -166,9 +179,11 @@ impl SharedArrayReader {
         if !self.looked_up || self.key.batch != batch {
             self.key.batch = batch;
             self.looked_up = true;
-            self.found = self.cache.get(&self.key).filter(|found| {
-                found.len() == length && is_batch_of(found, self.inner.get_data_type())
-            });
+            self.found = self
+                .cache
+                .get(&self.key)
+                .filter(|found| found.len() == length)
+                .and_then(|found| batch_of(found, self.inner.get_data_type()));
         }
         self.found.clone()
     }
@@ -425,8 +440,8 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Mutex;
 
-    use arrow_array::Int32Array;
     use arrow_array::types::Int32Type;
+    use arrow_array::{DictionaryArray, Int32Array, StringViewArray, UInt8Array};
     use rand::{RngExt, SeedableRng, rngs::StdRng};
 
     use super::*;
@@ -565,6 +580,28 @@ mod tests {
             assert_eq!(rows, [12, 13, 17].map(number));
             assert_eq!(*decoded.lock().unwrap(), decoded_rows);
         }
+    }
+
+    #[test]
+    fn strings_are_batches_of_their_bytes() {
+        let strings: ArrayRef = Arc::new(StringViewArray::from(vec![
+            Some("short"),
+            None,
+            Some("longer than a view has room for"),
+        ]));
+        let expected = strings.as_string_view().clone().to_binary_view();
+        let keys = UInt8Array::from(vec![0, 1, 2]);
+        let packed: ArrayRef = Arc::new(DictionaryArray::new(keys, Arc::clone(&strings)));
+        for batch in [&strings, &packed] {
+            let same = batch_of(Arc::clone(batch), &ArrowType::Utf8View).unwrap();
+            assert!(Arc::ptr_eq(&same, batch));
+            let bytes = batch_of(Arc::clone(batch), &ArrowType::BinaryView).unwrap();
+            let bytes = unpack(bytes).unwrap();
+            assert_eq!(bytes.as_binary_view(), &expected);
+            assert!(batch_of(Arc::clone(batch), &ArrowType::Int32).is_none());
+        }
+        // The bytes may not be a string.
+        assert!(batch_of(Arc::new(expected), &ArrowType::Utf8View).is_none());
     }
 
     #[test]

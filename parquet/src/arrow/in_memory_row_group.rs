@@ -16,7 +16,7 @@
 // under the License.
 
 use crate::arrow::ProjectionMask;
-use crate::arrow::array_reader::{RowGroups, SharedBatches, is_batch_of};
+use crate::arrow::array_reader::{RowGroups, SharedBatches, batch_of};
 use crate::arrow::arrow_reader::RowSelection;
 use crate::column::page::{PageIterator, PageReader};
 use crate::errors::ParquetError;
@@ -446,21 +446,16 @@ impl DecodedBatches {
         selected: &[usize],
         row_count: usize,
     ) -> Option<Self> {
-        let size = first.batch_size;
-        let batches = selected
-            .iter()
-            .enumerate()
-            .map(|(batch, &selected)| {
-                if selected == 0 {
-                    return Some(None);
-                }
-                let length = size.min(row_count - batch * size);
-                cache
-                    .get(&BatchKey { batch, ..first })
-                    .filter(|array| array.len() == length && is_batch_of(array, data_type))
-                    .map(Some)
-            })
-            .collect::<Option<Vec<_>>>()?;
+        let keys = selected.iter().enumerate();
+        let keys = keys.filter(|&(_, &selected)| selected > 0);
+        let keys: Vec<_> = keys.map(|(batch, _)| BatchKey { batch, ..first }).collect();
+        let mut batches = vec![None; selected.len()];
+        for (key, found) in keys.iter().zip(cache.get_all(&keys)?) {
+            let size = first.batch_size;
+            let length = size.min(row_count - key.batch * size);
+            let found = Some(found).filter(|found| found.len() == length)?;
+            batches[key.batch] = Some(batch_of(found, data_type)?);
+        }
         Some(Self { first, batches })
     }
 
