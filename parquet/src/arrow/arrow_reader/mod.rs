@@ -22,7 +22,7 @@ use arrow_array::{ArrayRef, BooleanArray, RecordBatch, RecordBatchReader};
 use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
 use arrow_schema::{ArrowError, DataType as ArrowType, FieldRef, Schema, SchemaRef};
 pub use filter::{ArrowPredicate, ArrowPredicateFn, RowFilter};
-use selection::MaskCursor;
+use selection::{BatchEnds, MaskCursor};
 pub use selection::{
     MaskRunIter, RowSelection, RowSelectionCursor, RowSelectionPolicy, RowSelector,
 };
@@ -1660,10 +1660,13 @@ fn read_mask_batch(
 ) -> Result<Option<RecordBatch>> {
     let mut selected_rows = 0;
     let mut filter_mask = FilterMaskAccumulator::default();
+    let mut ends = BatchEnds::new(batch_size, array_reader.batch_rows());
     array_reader.expect_selection();
 
     while selected_rows < batch_size && !mask_cursor.is_empty() {
-        let mask_chunk = mask_cursor.next_chunk(batch_size - selected_rows)?;
+        let Some(mask_chunk) = mask_cursor.next_chunk(&mut ends, selected_rows)? else {
+            break;
+        };
 
         if mask_chunk.initial_skip > 0 {
             let skipped = array_reader.skip_records(mask_chunk.initial_skip)?;
@@ -1753,41 +1756,31 @@ impl ParquetRecordBatchReader {
                 return read_mask_batch(self.array_reader.as_mut(), mask_cursor, batch_size);
             }
             RowSelectionCursor::Selectors(selectors_cursor) => {
+                let mut ends = BatchEnds::new(batch_size, self.array_reader.batch_rows());
                 while read_records < batch_size && !selectors_cursor.is_empty() {
-                    let front = selectors_cursor.next_selector();
-                    if front.skip {
-                        let skipped = self.array_reader.skip_records(front.row_count)?;
-
-                        if skipped != front.row_count {
-                            return Err(general_err!(
-                                "failed to skip rows, expected {}, got {}",
-                                front.row_count,
-                                skipped
-                            ));
+                    if selectors_cursor.selects_next() {
+                        let Some(rows) = selectors_cursor.next_rows(&mut ends, read_records) else {
+                            break;
+                        };
+                        match self.array_reader.read_records(rows)? {
+                            0 => break,
+                            rec => read_records += rec,
                         }
                         continue;
                     }
-
+                    let front = selectors_cursor.next_selector();
                     //Currently, when RowSelectors with row_count = 0 are included then its interpreted as end of reader.
                     //Fix is to skip such entries. See https://github.com/apache/arrow-rs/issues/2669
                     if front.row_count == 0 {
                         continue;
                     }
-
-                    // try to read record
-                    let need_read = batch_size - read_records;
-                    let to_read = match front.row_count.checked_sub(need_read) {
-                        Some(remaining) if remaining != 0 => {
-                            // if page row count less than batch_size we must set batch size to page row count.
-                            // add check avoid dead loop
-                            selectors_cursor.return_selector(RowSelector::select(remaining));
-                            need_read
-                        }
-                        _ => front.row_count,
-                    };
-                    match self.array_reader.read_records(to_read)? {
-                        0 => break,
-                        rec => read_records += rec,
+                    let skipped = self.array_reader.skip_records(front.row_count)?;
+                    if skipped != front.row_count {
+                        return Err(general_err!(
+                            "failed to skip rows, expected {}, got {}",
+                            front.row_count,
+                            skipped
+                        ));
                     }
                 }
             }

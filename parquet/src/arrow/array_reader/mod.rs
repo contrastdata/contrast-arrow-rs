@@ -131,6 +131,14 @@ pub trait ArrayReader: Send {
         selected.filter(&self.consume_batch()?)
     }
 
+    /// The rows of each decoded batch that this reader takes rows from, if it takes them from
+    /// such, the first of which begins at the first row of the row group. The rows of one of
+    /// them are returned without a copy, or with one if a selection leaves some out, but those of
+    /// several are also copied to one array: it is best to consume the reader between two.
+    fn batch_rows(&self) -> Option<usize> {
+        None
+    }
+
     /// Skips over `num_records` records, returning the number of rows skipped
     ///
     /// Note that calling `skip_records` with large values of `num_records` is

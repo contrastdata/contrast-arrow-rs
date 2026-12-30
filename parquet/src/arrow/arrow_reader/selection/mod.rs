@@ -52,7 +52,9 @@ use boolean::{
     MaskSelection, boolean_mask_from_selectors, limit_mask, mask_has_at_least_runs, offset_mask,
     split_off_mask, trim_mask,
 };
-pub(crate) use cursor::{LoadedRowRanges, MaskCursor, RowSelectionStrategy};
+#[cfg(test)]
+pub(crate) use cursor::MaskChunk;
+pub(crate) use cursor::{BatchEnds, LoadedRowRanges, MaskCursor, RowSelectionStrategy};
 pub use cursor::{RowSelectionCursor, RowSelectionPolicy};
 use ranges::{
     expand_to_batch_boundaries_from_selectors, scan_ranges_from_mask, scan_ranges_from_selectors,
@@ -286,19 +288,15 @@ impl RowSelection {
     pub(crate) fn auto_selection_strategy(&self, threshold: usize) -> RowSelectionStrategy {
         match &self.inner {
             RowSelectionInner::Selectors(selectors) => {
-                let (total_rows, run_count) =
-                    selectors
-                        .iter()
-                        .fold((0usize, 0usize), |(rows, count), selector| {
-                            if selector.row_count > 0 {
-                                (rows + selector.row_count, count + 1)
-                            } else {
-                                (rows, count)
-                            }
-                        });
+                let (mut total_rows, mut selected_rows, mut run_count) = (0, 0, 0);
+                for selector in selectors.iter().filter(|selector| selector.row_count > 0) {
+                    total_rows += selector.row_count;
+                    selected_rows += if selector.skip { 0 } else { selector.row_count };
+                    run_count += 1;
+                }
 
                 if run_count == 0
-                    || auto_min_mask_runs(total_rows, threshold)
+                    || auto_min_mask_runs(total_rows, selected_rows, threshold)
                         .is_some_and(|min_runs| run_count >= min_runs)
                 {
                     RowSelectionStrategy::Mask
@@ -306,15 +304,16 @@ impl RowSelection {
                     RowSelectionStrategy::Selectors
                 }
             }
-            RowSelectionInner::Mask(mask) => {
-                let mask = mask.mask();
+            RowSelectionInner::Mask(selection) => {
+                let selected_rows = selection.count();
+                let mask = selection.mask();
                 let total_rows = mask.len();
 
                 if total_rows == 0 {
                     return RowSelectionStrategy::Mask;
                 }
 
-                match auto_min_mask_runs(total_rows, threshold) {
+                match auto_min_mask_runs(total_rows, selected_rows, threshold) {
                     Some(min_runs) if mask_has_at_least_runs(mask, min_runs) => {
                         RowSelectionStrategy::Mask
                     }
@@ -371,7 +370,8 @@ impl RowSelection {
             return Self::from_boolean_buffer(BooleanBuffer::new_unset(0));
         }
 
-        let Some(min_mask_runs) = auto_min_mask_runs(total_rows, threshold) else {
+        let selected_rows = filters.iter().map(|filter| filter.true_count()).sum();
+        let Some(min_mask_runs) = auto_min_mask_runs(total_rows, selected_rows, threshold) else {
             return Self::from_filters(filters);
         };
 
@@ -779,21 +779,32 @@ impl RowSelection {
 /// Returns the minimum normalized run count for which the Auto selection policy
 /// would prefer a mask to RLE.
 ///
-/// Auto prefers masks when the average run length is strictly below `threshold`.
-/// For positive thresholds and totals below `usize::MAX`, the first qualifying
-/// run count is `floor(total_rows / threshold) + 1`.
+/// Selectors cost a call per run, and a mask costs the rows it doesn't skip: each unselected one
+/// is decoded for nothing, and each selected one copied once more, which is much less work.
+/// Auto prefers masks when the average run length is strictly below `threshold`, and also below
+/// a higher one, the fewer rows are left out: a mask is best for all but a few scattered rows,
+/// however long the runs between them. For positive thresholds, the first qualifying run count is
+/// `floor(cost / threshold) + 1`, where `cost` is at most `total_rows`.
 ///
 /// Returns `None` when selectors are always preferred for a non-empty selection.
 /// Callers handle empty selections separately.
 #[inline]
-fn auto_min_mask_runs(total_rows: usize, threshold: usize) -> Option<usize> {
+fn auto_min_mask_runs(total_rows: usize, selected_rows: usize, threshold: usize) -> Option<usize> {
+    /// How many selected rows a mask copies in the time that it decodes half a row, about.
+    const COPIED_ROWS: usize = 16;
+
+    let skipped_rows = total_rows.saturating_sub(selected_rows);
+    let cost = skipped_rows
+        .saturating_mul(2)
+        .saturating_add(selected_rows.div_ceil(COPIED_ROWS))
+        .min(total_rows);
     // The strict comparison against a saturated product cannot succeed when
     // the left-hand side is already usize::MAX.
-    if total_rows == usize::MAX {
+    if cost == usize::MAX {
         return None;
     }
 
-    let min_runs = total_rows.checked_div(threshold)?.checked_add(1)?;
+    let min_runs = cost.checked_div(threshold)?.checked_add(1)?;
     (min_runs <= total_rows).then_some(min_runs)
 }
 
@@ -1002,13 +1013,19 @@ mod tests {
 
     #[test]
     fn auto_min_mask_runs_matches_policy_boundaries() {
-        assert_eq!(auto_min_mask_runs(0, 32), None);
-        assert_eq!(auto_min_mask_runs(64, 0), None);
-        assert_eq!(auto_min_mask_runs(64, 1), None);
-        assert_eq!(auto_min_mask_runs(64, 32), Some(3));
-        assert_eq!(auto_min_mask_runs(64, 64), Some(2));
-        assert_eq!(auto_min_mask_runs(64, 65), Some(1));
-        assert_eq!(auto_min_mask_runs(usize::MAX, usize::MAX), None);
+        assert_eq!(auto_min_mask_runs(0, 0, 32), None);
+        for selected in [0, 32] {
+            assert_eq!(auto_min_mask_runs(64, selected, 0), None);
+            assert_eq!(auto_min_mask_runs(64, selected, 1), None);
+            assert_eq!(auto_min_mask_runs(64, selected, 32), Some(3));
+            assert_eq!(auto_min_mask_runs(64, selected, 64), Some(2));
+            assert_eq!(auto_min_mask_runs(64, selected, 65), Some(1));
+        }
+        assert_eq!(auto_min_mask_runs(usize::MAX, 0, usize::MAX), None);
+        // The fewer rows are skipped, the fewer runs make a mask worth it.
+        assert_eq!(auto_min_mask_runs(64_000, 48_000, 32), Some(1094));
+        assert_eq!(auto_min_mask_runs(64_000, 63_360, 32), Some(164));
+        assert_eq!(auto_min_mask_runs(64_000, 64_000, 32), Some(126));
     }
 
     #[test]
@@ -1035,6 +1052,20 @@ mod tests {
             RowSelection::from_filters(&run32_filters).auto_selection_strategy(32),
             RowSelectionStrategy::Selectors
         );
+        // Single rows left out between long runs: decoded in vain sooner than skipped one by one,
+        // unless they are very few.
+        let scattered = split_evenly(&run_mask(65_536, 99, 1), 8_192);
+        let few = split_evenly(&run_mask(65_536, 4_095, 1), 8_192);
+        assert_eq!(
+            RowSelection::from_filters(&scattered).auto_selection_strategy(32),
+            RowSelectionStrategy::Mask
+        );
+        assert_eq!(
+            RowSelection::from_filters(&few).auto_selection_strategy(32),
+            RowSelectionStrategy::Selectors
+        );
+        assert_auto_equivalent(&scattered, 32, "scattered skips");
+        assert_auto_equivalent(&few, 32, "few skips");
         assert_auto_equivalent(&run31_filters, 32, "run31 below threshold");
         assert_auto_equivalent(&run32_filters, 32, "run32 equal to threshold");
 
