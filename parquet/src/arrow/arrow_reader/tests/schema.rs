@@ -884,3 +884,52 @@ fn test_raw_repetition() {
         assert_eq!(full.column(idx), projected.column(0));
     }
 }
+
+#[test]
+fn files_of_one_schema_share_its_conversion() {
+    let write = |name: &str, first: i64, rows: i64| {
+        let ids = Arc::new(Int64Array::from_iter_values(first..first + rows)) as ArrayRef;
+        let names = StringArray::from_iter_values((0..rows).map(|row| format!("{name} {row}")));
+        let batch = RecordBatch::try_from_iter([(name, ids), ("s", Arc::new(names))]).unwrap();
+        let mut file = Vec::new();
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(10))
+            .build();
+        let mut writer = ArrowWriter::try_new(&mut file, batch.schema(), Some(properties)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        (Bytes::from(file), batch)
+    };
+    let (first, _) = write("id", 0, 5);
+    let (second, expected) = write("id", 100, 25);
+    let (other, _) = write("other", 0, 5);
+    // The strings are read as views, which the options say and the files do not.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", ArrowDataType::Int64, false),
+        Field::new("s", ArrowDataType::Utf8View, false),
+    ]));
+    let options = ArrowReaderOptions::new().with_schema(Arc::clone(&schema));
+    let load = |file: &Bytes, options| ArrowReaderMetadata::load(file, options).unwrap();
+    let first = load(&first, options);
+    let footer = |file: &Bytes| Arc::clone(load(file, ArrowReaderOptions::new()).metadata());
+
+    let shared = first.try_with_metadata(footer(&second)).unwrap();
+    assert!(Arc::ptr_eq(shared.schema(), first.schema()));
+    assert_eq!(shared.metadata().num_row_groups(), 3);
+    let batches = ParquetRecordBatchReaderBuilder::new_with_metadata(second, shared)
+        .build()
+        .unwrap()
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .unwrap();
+    let read = concat_batches(&schema, &batches).unwrap();
+    assert_eq!(read.column(0), expected.column(0));
+    assert!(
+        read.column(1)
+            .as_string_view()
+            .iter()
+            .eq(expected.column(1).as_string::<i32>().iter())
+    );
+
+    let error = first.try_with_metadata(footer(&other)).unwrap_err();
+    assert!(error.to_string().contains("different Parquet schemas"));
+}
