@@ -206,7 +206,8 @@ impl BatchCoalescer {
     ///
     /// If `Some(limit)`, batches larger than this limit will bypass coalescing
     /// when there is no buffered data, or when the previously buffered data
-    /// already exceeds this limit.
+    /// already exceeds this limit. So does a batch of at most the
+    /// target_batch_size that does not fit beside the buffered data.
     ///
     /// If `None`, all batches will be coalesced according to the
     /// target_batch_size.
@@ -491,6 +492,9 @@ impl BatchCoalescer {
         //   → buffer: [300, 1200] (1500 total)
         //   → 1500 > target_batch_size → split: output [1000], buffer [500]
         //   Result: [1000], [500] - normal split/merge behavior maintained
+        //
+        // A batch of at most the target size merges only if it fits beside the
+        // buffer: [300, 600] → buffer [900], but [300, 900] → output [300], [900].
 
         // =============================================================================
         // Comparison: Default vs Optimized Behavior
@@ -550,14 +554,22 @@ impl BatchCoalescer {
             // Case 2: Buffer too large - flush then emit to avoid oversized merge
             // Example: [850] + [1200] → output [850], then output [1200]
             // This prevents creating batches much larger than both target_batch_size
-            // and biggest_coalesce_batch_size, which could cause memory issues
-            if self.buffered_rows > limit {
+            // and biggest_coalesce_batch_size, which could cause memory issues.
+            //
+            // The same for a batch of at most the target size that no longer fits.
+            // Example: [300] + [900] → output [300], then output [900]
+            // It would be split, and what is left of it would split the next one:
+            // a few rows ahead of full batches would have every row of them copied.
+            let no_longer_fits = batch_size <= self.target_batch_size
+                && batch_size > self.target_batch_size - self.buffered_rows;
+            if self.buffered_rows > limit || no_longer_fits {
                 self.finish_buffered_batch()?;
                 self.completed.push_back(batch);
                 return Ok(());
             }
 
             // Case 3: Small buffer - proceed with normal coalescing
+            // Example: [300] + [600] → buffer [900]
             // Example: [300] + [1200] → split and merge normally
             // This ensures small batches still get properly coalesced
             // while allowing some controlled growth beyond the limit
@@ -2528,6 +2540,23 @@ mod tests {
             assert_eq!(batch.num_rows(), 100);
         }
         assert_eq!(coalescer.get_buffered_rows(), 10);
+    }
+
+    #[test]
+    fn a_few_rows_ahead_of_full_batches_do_not_split_them() {
+        let schema = Schema::new(vec![Field::new("c0", DataType::Int32, false)]);
+        let mut coalescer =
+            BatchCoalescer::new(Arc::new(schema), 100).with_biggest_coalesce_batch_size(Some(50));
+        let mut sizes = vec![];
+        for rows in [40, 90, 90, 100, 20, 60, 90, 30, 80] {
+            coalescer.push_batch(create_test_batch(rows)).unwrap();
+            while let Some(batch) = coalescer.next_completed_batch() {
+                sizes.push(batch.num_rows());
+            }
+        }
+        // 20 and 60 fit together; 80 leaves the 30 rows before it.
+        assert_eq!(sizes, [40, 90, 90, 100, 80, 90, 30, 80]);
+        assert_eq!(coalescer.get_buffered_rows(), 0);
     }
 
     #[test]
