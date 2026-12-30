@@ -42,6 +42,8 @@ pub(crate) struct SharedArrayReader {
     cache: Arc<dyn ArrayCache>,
     /// See [`SharedBatches::fetched`].
     fetched: Option<Vec<Range<usize>>>,
+    /// See [`SharedBatches::whole_chunk`].
+    whole_chunk: bool,
     /// See [`SharedBatches::selected`].
     selected: Option<Arc<[usize]>>,
     /// The key of the batch last looked up.
@@ -157,6 +159,7 @@ impl SharedArrayReader {
             inner,
             cache: shared.cache,
             fetched: shared.fetched,
+            whole_chunk: shared.whole_chunk,
             selected: shared.selected,
             key: BatchKey {
                 row_group: shared.row_group,
@@ -207,7 +210,7 @@ impl SharedArrayReader {
         };
         if self.inner_position > first
             || !self.is_fetched(first..first + length)
-            || !self.cache.wants(&self.key, rows, self.fetched.is_none())
+            || !self.cache.wants(&self.key, rows, self.whole_chunk)
         {
             return Ok(None);
         }
@@ -533,6 +536,7 @@ mod tests {
             row_group: 0,
             complete: false,
             fetched: None,
+            whole_chunk: true,
             selected: None,
         };
         let reader = SharedArrayReader::new(inner, shared, 0, rows as usize, 10);
@@ -587,14 +591,14 @@ mod tests {
 
     #[test]
     fn a_cache_is_told_of_reads_of_whole_chunks() {
-        for fetched in [None, Some(std::iter::once(10..25).collect())] {
+        for whole_chunk in [true, false] {
             let cache = Arc::new(Batches::default());
             let (mut reader, _) = reader(&cache, 25);
-            reader.fetched.clone_from(&fetched);
+            reader.whole_chunk = whole_chunk;
             assert_eq!(reader.skip_records(12).unwrap(), 12);
             assert_eq!(reader.read_records(2).unwrap(), 2);
             let asked = std::mem::take(&mut *cache.asked.lock().unwrap());
-            assert_eq!(asked, [(1, fetched.is_none())]);
+            assert_eq!(asked, [(1, whole_chunk)]);
         }
     }
 

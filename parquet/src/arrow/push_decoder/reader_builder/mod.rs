@@ -892,15 +892,7 @@ impl RowGroupReaderBuilder {
 
     /// Get the offset index for the specified row group, if any
     fn row_group_offset_index(&self, row_group_idx: usize) -> Option<RowGroupPageIndex> {
-        if self
-            .metadata
-            .page_index()
-            .is_some_and(|pi| pi.has_offset_indexes())
-        {
-            Some(self.metadata.page_index_for_row_group(row_group_idx))
-        } else {
-            None
-        }
+        self.metadata.offset_indexes_for_row_group(row_group_idx)
     }
 }
 

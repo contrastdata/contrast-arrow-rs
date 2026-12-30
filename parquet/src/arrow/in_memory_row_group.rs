@@ -25,6 +25,7 @@ use crate::file::metadata::{ParquetMetaData, RowGroupMetaData};
 use crate::file::page_cache::{ArrayCache, BatchKey, PageCache};
 use crate::file::page_index::offset_index::PageLocation;
 use crate::file::reader::{ChunkReader, Length, SerializedPageReader};
+use crate::file::serialized_reader::offset_index_of_chunk;
 use arrow_array::{Array, ArrayRef};
 use arrow_schema::DataType;
 use bytes::{Buf, Bytes};
@@ -66,6 +67,8 @@ impl InMemoryRowGroup<'_> {
     /// The `selection` for Cached columns is expanded to batch boundaries to simplify
     /// accounting for what data is cached.
     ///
+    /// The columns in `wider` are fetched for the selection there, in place of `selection`.
+    ///
     /// The ranges of each column chunk come from [`ColumnFetch`].
     pub(crate) fn fetch_ranges(
         &self,
@@ -73,6 +76,7 @@ impl InMemoryRowGroup<'_> {
         selection: Option<&RowSelection>,
         batch_size: usize,
         cache_mask: Option<&ProjectionMask>,
+        wider: &[(usize, RowSelection)],
     ) -> FetchRanges {
         let metadata = self.metadata.row_group(self.row_group_idx);
         // With a `RowSelection` and an `OffsetIndex`, only fetch the pages
@@ -92,6 +96,10 @@ impl InMemoryRowGroup<'_> {
             let locations = page_index
                 .and_then(|page_index| page_index.offset_index(idx))
                 .map(|offset_index| offset_index.page_locations().as_slice());
+            let selection = match wider.iter().find(|(column, _)| *column == idx) {
+                Some((_, wider)) => Some(wider),
+                None => selection,
+            };
             let column_selection =
                 column_selection(selection, expanded_selection.as_ref(), cache_mask, idx);
             let (start, len) = metadata.column(idx).byte_range();
@@ -179,6 +187,34 @@ impl InMemoryRowGroup<'_> {
                     }));
                 }
             }
+        }
+    }
+}
+
+impl InMemoryRowGroup<'_> {
+    /// Learns the page locations of the column chunks held whole that have none, if the metadata
+    /// keeps them: see [`ParquetMetaData::learn_page_locations`].
+    pub(crate) fn learn_page_locations(&mut self) {
+        let row_group = self.row_group_idx;
+        let learned = self.metadata.learned_pages();
+        let mut any = false;
+        for (idx, chunk) in self.column_chunks.iter().enumerate() {
+            let Some(ColumnChunkData::Dense { data, .. }) = chunk.as_deref() else {
+                continue;
+            };
+            if learned.wants(row_group, idx) && self.metadata.offset_index(row_group, idx).is_none()
+            {
+                let column = self.metadata.row_group(row_group).column(idx);
+                let pages = match self.metadata.is_encrypted() {
+                    true => None,
+                    false => offset_index_of_chunk(data, column, self.row_count),
+                };
+                learned.put(row_group, idx, pages);
+                any = true;
+            }
+        }
+        if any {
+            self.page_index = self.metadata.offset_indexes_for_row_group(row_group);
         }
     }
 }
@@ -339,6 +375,8 @@ impl RowGroups for InMemoryRowGroup<'_> {
 
     fn array_cache(&self, i: usize) -> Option<SharedBatches> {
         let kept = || self.page_cache.as_ref()?.arrays();
+        let own_index = self.metadata.page_index();
+        let own_index = own_index.and_then(|index| index.offset_index(self.row_group_idx, i));
         let (cache, complete, fetched) = match self.column_chunks[i].as_deref()? {
             ColumnChunkData::Decoded(batches) => (Arc::clone(batches) as _, true, None),
             ColumnChunkData::Dense { .. } => (kept()?, false, None),
@@ -355,6 +393,7 @@ impl RowGroups for InMemoryRowGroup<'_> {
             row_group: self.row_group_idx,
             complete,
             fetched,
+            whole_chunk: own_index.is_none(),
             selected: self.selected.clone(),
         })
     }

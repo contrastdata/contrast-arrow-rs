@@ -105,14 +105,7 @@ impl DataRequest {
             selected,
         } = self;
 
-        let page_index = if parquet_metadata
-            .page_index()
-            .is_some_and(|pi| pi.has_offset_indexes())
-        {
-            Some(parquet_metadata.page_index_for_row_group(row_group_idx))
-        } else {
-            None
-        };
+        let page_index = parquet_metadata.offset_indexes_for_row_group(row_group_idx);
 
         // Create an InMemoryRowGroup to hold the column chunks, this is a
         // temporary structure used to tell the ArrowReaders what pages are
@@ -128,6 +121,7 @@ impl DataRequest {
         };
 
         in_memory_row_group.fill_column_chunks(projection, page_start_offsets, chunks);
+        in_memory_row_group.learn_page_locations();
 
         // Clear the ranges that were explicitly requested
         buffers.clear_ranges(&ranges);
@@ -240,6 +234,59 @@ impl<'a> DataRequestBuilder<'a> {
         self.selection.map(|_| selected.into())
     }
 
+    /// The columns of which the caller is about to keep batches that the selection reads in part,
+    /// each with the selection and all rows of those batches, whose pages it takes to decode them.
+    fn whole_batches(
+        &self,
+        column_chunks: &[Option<Arc<ColumnChunkData>>],
+        selected: Option<&[usize]>,
+    ) -> Vec<(usize, RowSelection)> {
+        let mut wider = vec![];
+        let (Some(selected), Some(selection), Some((arrays, root))) =
+            (selected, self.selection, self.arrays.as_ref())
+        else {
+            return wider;
+        };
+        let ParquetFieldType::Group { children } = &root.field_type else {
+            return wider;
+        };
+        let (size, row_count) = (self.batch_size, self.row_count);
+        for field in children {
+            let ParquetFieldType::Primitive { col_idx, .. } = field.field_type else {
+                continue;
+            };
+            let metadata = self.parquet_metadata;
+            if !self.projection.leaf_included(col_idx)
+                || column_chunks[col_idx].is_some()
+                || !SharedArrayReader::supports(&field.arrow_type)
+                || metadata.offset_index(self.row_group_idx, col_idx).is_none()
+            {
+                continue;
+            }
+            let own_index = metadata.page_index();
+            let whole_chunk = own_index
+                .and_then(|index| index.offset_index(self.row_group_idx, col_idx))
+                .is_none();
+            let wanted = selected.iter().enumerate().filter_map(|(batch, &rows)| {
+                let range = batch * size..row_count.min((batch + 1) * size);
+                let key = BatchKey {
+                    row_group: self.row_group_idx,
+                    column: col_idx,
+                    batch_size: size,
+                    batch,
+                };
+                let is_part = rows > 0 && rows < range.len();
+                (is_part && arrays.will_want(&key, rows, whole_chunk)).then_some(range)
+            });
+            let mut wanted = wanted.peekable();
+            if wanted.peek().is_some() {
+                let batches = RowSelection::from_consecutive_ranges(wanted, row_count);
+                wider.push((col_idx, selection.union(&batches)));
+            }
+        }
+        wider
+    }
+
     /// Set an optional row selection to apply
     pub(super) fn with_selection(mut self, selection: Option<&'a RowSelection>) -> Self {
         self.selection = selection;
@@ -271,6 +318,7 @@ impl<'a> DataRequestBuilder<'a> {
             vec![None; row_group.columns().len()]
         });
         let selected = self.take_decoded(&mut column_chunks);
+        let wider = self.whole_batches(&column_chunks, selected.as_deref());
 
         let Self {
             row_group_idx,
@@ -284,14 +332,7 @@ impl<'a> DataRequestBuilder<'a> {
             arrays: _,
         } = self;
 
-        let page_index = if parquet_metadata
-            .page_index()
-            .is_some_and(|pi| pi.has_offset_indexes())
-        {
-            Some(parquet_metadata.page_index_for_row_group(row_group_idx))
-        } else {
-            None
-        };
+        let page_index = parquet_metadata.offset_indexes_for_row_group(row_group_idx);
 
         // Create an InMemoryRowGroup to hold the column chunks, this is a
         // temporary structure used to tell the ArrowReaders what pages are
@@ -309,7 +350,7 @@ impl<'a> DataRequestBuilder<'a> {
         let FetchRanges {
             ranges,
             page_start_offsets,
-        } = row_group.fetch_ranges(projection, selection, batch_size, cache_projection);
+        } = row_group.fetch_ranges(projection, selection, batch_size, cache_projection, &wider);
 
         DataRequest {
             // Save any previously read column chunks

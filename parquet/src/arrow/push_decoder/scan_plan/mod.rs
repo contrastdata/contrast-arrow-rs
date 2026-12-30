@@ -128,7 +128,10 @@ pub(crate) use super::reader_builder::Stage as ScanStage;
 ///   plan is made. It can cover more, for example ranges that a
 ///   [`RowFilter`] makes unnecessary. One request can span more than one
 ///   planned range: without a row selection, the decoder requests a complete
-///   column chunk, and the plan lists the pages of the column chunk.
+///   column chunk, and the plan lists the pages of the column chunk. The
+///   exception is an [`ArrayCache`](crate::file::page_cache::ArrayCache) that
+///   is about to keep batches of the selected rows: the decoder then also
+///   requests the other pages of these batches, which the plan does not list.
 /// * The ranges are generated on demand, as you iterate. The plan does not
 ///   calculate a range until you ask for it.
 /// * The plan comes from the current state of the decoder. To plan the
