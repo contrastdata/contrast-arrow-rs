@@ -1138,6 +1138,36 @@ impl ArrowReaderMetadata {
         }
     }
 
+    /// The reader metadata of another file that has the Parquet schema of this one, and is read
+    /// with the same options: `metadata` with the Arrow schema and the fields of this one.
+    ///
+    /// Opening the many files of a table this way converts their schema once instead of once
+    /// for each file, which takes long for one of many columns.
+    ///
+    /// # Notes
+    ///
+    /// Unless the options supply a schema or skip the Arrow schema that a writer embeds in a
+    /// file's key value metadata, the Arrow schema also depends on that. The caller has to
+    /// know that both files embed the same, or none.
+    ///
+    /// # Errors
+    ///
+    /// If the files have different Parquet schemas.
+    pub fn try_with_metadata(&self, metadata: Arc<ParquetMetaData>) -> Result<Self> {
+        let schema = |metadata: &ParquetMetaData| metadata.file_metadata().schema_descr_ptr();
+        let (this, other) = (schema(&self.metadata), schema(&metadata));
+        if !Arc::ptr_eq(&this, &other) && this.root_schema() != other.root_schema() {
+            return Err(general_err!(
+                "the files have different Parquet schemas, so they do not share an Arrow schema"
+            ));
+        }
+        Ok(Self {
+            metadata,
+            schema: Arc::clone(&self.schema),
+            fields: self.fields.clone(),
+        })
+    }
+
     fn with_supplied_schema(
         metadata: Arc<ParquetMetaData>,
         supplied_schema: SchemaRef,
