@@ -17,7 +17,6 @@
 
 use arrow_array::builder::BooleanBufferBuilder;
 use arrow_buffer::Buffer;
-use arrow_buffer::bit_chunk_iterator::UnalignedBitChunk;
 use arrow_buffer::bit_util::compress;
 use bytes::Bytes;
 
@@ -433,31 +432,75 @@ impl PackedDecoder {
         Ok(None)
     }
 
+    /// Appends up to `len` levels to `buffer`, returning how many there were
+    ///
+    /// Writers alternate between the two kinds of runs every few levels when nulls are
+    /// scattered, so the bits of short runs are gathered in a word instead of being appended
+    /// to `buffer` run by run.
     fn read(&mut self, buffer: &mut BooleanBufferBuilder, len: usize) -> Result<usize> {
+        if self.rle_left >= len {
+            buffer.append_n(len, self.rle_value);
+            self.rle_left -= len;
+            return Ok(len);
+        }
+
+        let start = buffer.len();
+        buffer.advance(len);
+        let mut writer = LevelWriter::new(buffer.as_slice_mut(), start);
+
         let mut read = 0;
-        while read != len {
+        let result = loop {
+            if read == len {
+                break Ok(());
+            }
             if self.rle_left != 0 {
                 let to_read = self.rle_left.min(len - read);
-                buffer.append_n(to_read, self.rle_value);
+                writer.put_run(to_read, self.rle_value);
                 self.rle_left -= to_read;
                 read += to_read;
             } else if self.packed_count != self.packed_offset {
-                let to_read = (self.packed_count - self.packed_offset).min(len - read);
-                let offset = self.data_offset * 8 + self.packed_offset;
-                buffer.append_packed_range(offset..offset + to_read, self.data.as_ref());
-                self.packed_offset += to_read;
-                read += to_read;
-
-                if self.packed_offset == self.packed_count {
-                    self.data_offset += self.packed_count / 8;
-                }
+                let (word, count) = self.next_packed(len - read);
+                writer.put_word(word, count);
+                read += count;
             } else if self.data_offset == self.data.len() {
-                break;
-            } else {
-                self.next_rle_block()?
+                break Ok(());
+            } else if let Err(e) = self.next_rle_block() {
+                break Err(e);
             }
+        };
+        writer.finish();
+        buffer.truncate(start + read);
+        result.map(|()| read)
+    }
+
+    /// Consumes up to `max` levels of the current packed run, at most a word of them
+    ///
+    /// Returns the levels, lowest bit first and zero above the last one, and their number.
+    /// The run must have levels left.
+    #[inline]
+    fn next_packed(&mut self, max: usize) -> (u64, usize) {
+        let offset = self.packed_offset % 8;
+        let count = (self.packed_count - self.packed_offset)
+            .min(max)
+            .min(64 - offset);
+
+        let bytes = &self.data[self.data_offset + self.packed_offset / 8..];
+        let word = match bytes.first_chunk() {
+            Some(word) => u64::from_le_bytes(*word),
+            None => {
+                // The end of the page
+                let mut word = [0; 8];
+                let len = (offset + count).div_ceil(8);
+                word[..len].copy_from_slice(&bytes[..len]);
+                u64::from_le_bytes(word)
+            }
+        };
+
+        self.packed_offset += count;
+        if self.packed_offset == self.packed_count {
+            self.data_offset += self.packed_count / 8;
         }
-        Ok(read)
+        ((word >> offset) & (u64::MAX >> (64 - count)), count)
     }
 
     /// Skips `level_num` definition levels
@@ -475,16 +518,9 @@ impl PackedDecoder {
                     skipped_value += to_skip;
                 }
             } else if self.packed_count != self.packed_offset {
-                let to_skip =
-                    (self.packed_count - self.packed_offset).min(level_num - skipped_level);
-                let offset = self.data_offset * 8 + self.packed_offset;
-                let bit_chunk = UnalignedBitChunk::new(self.data.as_ref(), offset, to_skip);
-                skipped_value += bit_chunk.count_ones();
-                self.packed_offset += to_skip;
-                skipped_level += to_skip;
-                if self.packed_offset == self.packed_count {
-                    self.data_offset += self.packed_count / 8;
-                }
+                let (word, count) = self.next_packed(level_num - skipped_level);
+                skipped_value += word.count_ones() as usize;
+                skipped_level += count;
             } else if self.data_offset == self.data.len() {
                 break;
             } else {
@@ -492,6 +528,85 @@ impl PackedDecoder {
             }
         }
         Ok((skipped_value, skipped_level))
+    }
+}
+
+/// Writes bits to the zeroed end of a bitmap a word at a time
+struct LevelWriter<'a> {
+    bytes: &'a mut [u8],
+    /// The byte of `bytes` that the lowest bit of `word` belongs to
+    offset: usize,
+    /// Bits not yet written to `bytes`
+    word: u64,
+    /// The number of bits in `word`, always less than 64
+    count: usize,
+}
+
+impl<'a> LevelWriter<'a> {
+    /// Writes from bit `start` of `bytes`, all of which must be zero from there on
+    fn new(bytes: &'a mut [u8], start: usize) -> Self {
+        let (offset, count) = (start / 8, start % 8);
+        // The bits before `start` in its byte are written again with the first word
+        let word = match count {
+            0 => 0,
+            _ => bytes[offset] as u64,
+        };
+        Self {
+            bytes,
+            offset,
+            word,
+            count,
+        }
+    }
+
+    /// Writes the `count` low bits of `word`, the rest of which must be zero
+    #[inline]
+    fn put_word(&mut self, word: u64, count: usize) {
+        self.word |= word << self.count;
+        let total = self.count + count;
+        if total < 64 {
+            self.count = total;
+            return;
+        }
+        self.flush();
+        // The bits of `word` that did not fit, none if `self.count` was zero
+        self.word = word.checked_shr((64 - self.count) as u32).unwrap_or(0);
+        self.count = total - 64;
+    }
+
+    /// Writes `count` times `value`
+    #[inline]
+    fn put_run(&mut self, count: usize, value: bool) {
+        let ones = match value {
+            true => u64::MAX,
+            false => 0,
+        };
+        self.word |= ones << self.count;
+        let total = self.count + count;
+        if total >= 64 {
+            self.flush();
+            let bytes = total / 64 * 8 - 8;
+            if value {
+                self.bytes[self.offset..self.offset + bytes].fill(u8::MAX);
+            }
+            self.offset += bytes;
+            self.word = ones;
+        }
+        self.count = total % 64;
+        self.word &= (1 << self.count) - 1;
+    }
+
+    /// Writes all of `word`
+    #[inline]
+    fn flush(&mut self) {
+        self.bytes[self.offset..self.offset + 8].copy_from_slice(&self.word.to_le_bytes());
+        self.offset += 8;
+    }
+
+    /// Writes the bits that do not fill a word
+    fn finish(self) {
+        let len = self.count.div_ceil(8);
+        self.bytes[self.offset..self.offset + len].copy_from_slice(&self.word.to_le_bytes()[..len]);
     }
 }
 
@@ -614,6 +729,51 @@ mod tests {
         }
         assert_eq!(read_level + skip_level, len);
         assert_eq!(read_value + skip_value, total_value);
+    }
+
+    #[test]
+    fn test_packed_decoder_run_shapes() {
+        let mut rng = rng();
+        // The chance of a level to differ from the one before
+        for change in [0.001, 0.02, 0.1, 0.5] {
+            for start in 0..70 {
+                let len = rng.random_range(1..3000);
+                let mut levels = Vec::with_capacity(len);
+                let mut level = rng.random_bool(0.5);
+                for _ in 0..len {
+                    level ^= rng.random_bool(change);
+                    levels.push(level);
+                }
+                let mut encoder = RleEncoder::new(1, 1024);
+                levels.iter().for_each(|&level| encoder.put(level as u64));
+                let mut decoder = PackedDecoder::new();
+                decoder.set_data(Encoding::RLE, encoder.consume().into());
+
+                let mut expected = vec![true; start];
+                let mut decoded = BooleanBufferBuilder::new(0);
+                decoded.append_n(start, true);
+                let mut at = 0;
+                while at < len {
+                    let count = rng.random_range(1..=(len - at).min(700));
+                    let levels = &levels[at..at + count];
+                    if rng.random_bool(0.3) {
+                        let valid = levels.iter().filter(|&&level| level).count();
+                        assert_eq!(decoder.skip(count).unwrap(), (valid, count));
+                    } else {
+                        assert_eq!(decoder.read(&mut decoded, count).unwrap(), count);
+                        expected.extend(levels);
+                    }
+                    at += count;
+                }
+
+                // The encoder fills its last packed group, so there may be more levels,
+                // but never more than a group
+                let more = decoder.read(&mut decoded, 100).unwrap();
+                assert!(more < 8, "{more}");
+                expected.resize(expected.len() + more, false);
+                assert_eq!(decoded.finish(), expected.into());
+            }
+        }
     }
 
     #[test]
