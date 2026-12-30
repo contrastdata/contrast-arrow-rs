@@ -22,8 +22,8 @@ use bytes::Bytes;
 use crate::data_type::{AsBytes, ByteArray, FixedLenByteArray, Int96};
 use crate::errors::{ParquetError, Result};
 use crate::util::bit_pack::{
-    pack8, pack8_blocks, pack16, pack16_blocks, pack32, pack32_blocks, pack64, pack64_blocks,
-    unpack8, unpack16, unpack32, unpack64,
+    no_groups, pack8, pack8_blocks, pack16, pack16_blocks, pack32, pack32_blocks, pack64,
+    pack64_blocks, unpack8, unpack16, unpack32, unpack32_groups, unpack64, unpack64_groups,
 };
 
 #[inline]
@@ -75,6 +75,17 @@ pub trait BitPacking {
     where
         Self: Sized;
 
+    /// Converts groups of 8 bitpacked values from the start of `input` to `output`, as many
+    /// as vector instructions of the CPU can, and returns the number of values. This is 0 where
+    /// the CPU, the type or `num_bits` allow none, and can be less than there are values, for
+    /// one as whole vectors are read from `input`.
+    fn unpack_groups(_input: &[u8], _output: &mut [Self], _num_bits: usize) -> usize
+    where
+        Self: Sized,
+    {
+        0
+    }
+
     /// Packs the first `BATCH_SIZE` values of `input` into `output`.
     /// `input` needs to contain at least `BATCH_SIZE` elements and `output` needs
     /// space for at least `num_bits * BATCH_SIZE / 8` bytes, otherwise this
@@ -120,7 +131,7 @@ macro_rules! from_le_bytes {
 }
 
 macro_rules! bit_packing {
-    ($($ty: ty => ($unpack: path, $pack: path, $pack_blocks: path)),*) => {
+    ($($ty: ty => ($unpack: path, $unpack_groups: path, $pack: path, $pack_blocks: path)),*) => {
         $(
             impl BitPacking for $ty {
                 const BIT_CAPACITY: usize = std::mem::size_of::<$ty>() * 8;
@@ -140,6 +151,11 @@ macro_rules! bit_packing {
                 #[inline]
                 fn unpack_batch(input: &[u8], output: &mut [Self], num_bits: usize) {
                     $unpack(input, (&mut output[..Self::BATCH_SIZE]).try_into().unwrap(), num_bits)
+                }
+
+                #[inline]
+                fn unpack_groups(input: &[u8], output: &mut [Self], num_bits: usize) -> usize {
+                    $unpack_groups(input, output, num_bits)
                 }
 
                 #[inline]
@@ -189,6 +205,13 @@ macro_rules! bit_packing_delegate {
                 }
 
                 #[inline]
+                fn unpack_groups(input: &[u8], output: &mut [Self], num_bits: usize) -> usize {
+                    // Safety: ty and delegate have the same size and alignment, and this macro is only used for types that have transmutable bit patterns.
+                    let output: &mut [$delegate] = unsafe { std::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<$delegate>(), output.len()) };
+                    <$delegate>::unpack_groups(input, output, num_bits)
+                }
+
+                #[inline]
                 fn pack_batch(input: &[Self], output: &mut [u8], num_bits: usize) {
                     // Safety: ty and delegate have the same size and alignment, and this macro is only used for types that have transmutable bit patterns.
                     let input: &[$delegate] = unsafe { std::slice::from_raw_parts(input.as_ptr().cast::<$delegate>(), input.len()) };
@@ -208,9 +231,9 @@ macro_rules! bit_packing_delegate {
 
 from_le_bytes! { u8, u16, u32, u64, i8, i16, i32, i64 }
 bit_packing!(
-    u8 => (unpack8, pack8, pack8_blocks),
-    u16 => (unpack16, pack16, pack16_blocks),
-    u32 => (unpack32, pack32, pack32_blocks)
+    u8 => (unpack8, no_groups, pack8, pack8_blocks),
+    u16 => (unpack16, no_groups, pack16, pack16_blocks),
+    u32 => (unpack32, unpack32_groups, pack32, pack32_blocks)
 );
 
 // `u64` is written out by hand: the `as` casts the macro uses would be no-ops here,
@@ -237,6 +260,11 @@ impl BitPacking for u64 {
             (&mut output[..Self::BATCH_SIZE]).try_into().unwrap(),
             num_bits,
         )
+    }
+
+    #[inline]
+    fn unpack_groups(input: &[u8], output: &mut [Self], num_bits: usize) -> usize {
+        unpack64_groups(input, output, num_bits)
     }
 
     #[inline]
@@ -983,6 +1011,15 @@ impl BitReader {
 
         assert_ne!(T::BIT_CAPACITY, 0);
         assert!(num_bits <= T::BIT_CAPACITY);
+
+        // With vectors, whole groups of 8 values, which take `num_bits` bytes each
+        let unpacked = T::unpack_groups(
+            &self.buffer[self.byte_offset..],
+            &mut batch[i..values_to_read],
+            num_bits,
+        );
+        self.byte_offset += unpacked / 8 * num_bits;
+        i += unpacked;
 
         // Read directly into output buffer
         while values_to_read - i >= T::BATCH_SIZE {
