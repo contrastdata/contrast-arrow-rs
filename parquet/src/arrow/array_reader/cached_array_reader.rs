@@ -85,6 +85,11 @@ pub struct CachedArrayReader {
     /// Local cache to store batches between read_records and consume_batch calls
     /// This ensures data is available even if the shared cache evicts items
     local_cache: HashMap<BatchID, ArrayRef>,
+    /// The rows from `outer_position` up to this one are in a batch of `local_cache`, so
+    /// that the next runs of them are selected without looking the batch up.
+    held_until: usize,
+    /// Rows read from the cache that `metrics` doesn't count yet
+    uncounted_reads: usize,
     /// Statistics to report on the Cache behavior
     metrics: ArrowReaderMetrics,
     /// Exclusive upper bound of the batch ids already removed from the shared
@@ -113,6 +118,8 @@ impl CachedArrayReader {
             selections: BooleanBufferBuilder::new(0),
             role,
             local_cache: HashMap::new(),
+            held_until: 0,
+            uncounted_reads: 0,
             metrics,
             cleaned_up_to: 0,
         }
@@ -208,6 +215,13 @@ impl ArrayReader for CachedArrayReader {
     }
 
     fn read_records(&mut self, num_records: usize) -> Result<usize> {
+        // Most runs of a scattered selection begin and end in the batch of the one before.
+        if self.outer_position + num_records <= self.held_until {
+            self.uncounted_reads += num_records;
+            self.outer_position += num_records;
+            self.selections.append_n(num_records, true);
+            return Ok(num_records);
+        }
         let mut read = 0;
         while read < num_records {
             let batch_id = self.get_batch_id_from_position(self.outer_position);
@@ -231,12 +245,13 @@ impl ArrayReader for CachedArrayReader {
 
             match cached_len {
                 Some(array_len) => {
-                    if array_len + batch_id.val * self.batch_size > self.outer_position {
+                    self.held_until = array_len + batch_id.val * self.batch_size;
+                    if self.held_until > self.outer_position {
                         // the cache batch has some records that we can select
-                        let v = array_len + batch_id.val * self.batch_size - self.outer_position;
+                        let v = self.held_until - self.outer_position;
                         let select_cnt = std::cmp::min(num_records - read, v);
                         read += select_cnt;
-                        self.metrics.increment_cache_reads(select_cnt);
+                        self.uncounted_reads += select_cnt;
                         self.outer_position += select_cnt;
                         self.selections.append_n(select_cnt, true);
                     } else {
@@ -280,6 +295,8 @@ impl ArrayReader for CachedArrayReader {
     }
 
     fn consume_batch(&mut self) -> Result<ArrayRef> {
+        self.metrics
+            .increment_cache_reads(std::mem::take(&mut self.uncounted_reads));
         let row_count = self.selections.len();
         if row_count == 0 {
             return Ok(new_empty_array(self.inner.get_data_type()));
@@ -369,7 +386,8 @@ mod tests {
     use super::*;
     use crate::arrow::array_reader::ArrayReader;
     use crate::arrow::array_reader::row_group_cache::RowGroupCache;
-    use arrow_array::{ArrayRef, Int32Array};
+    use arrow_array::cast::AsArray;
+    use arrow_array::{ArrayRef, Int32Array, types::Int32Type};
     use std::sync::{Arc, RwLock};
 
     // Mock ArrayReader for testing
@@ -492,6 +510,47 @@ mod tests {
         assert_eq!(array2.len(), 1);
         let int32_array = array2.as_any().downcast_ref::<Int32Array>().unwrap();
         assert_eq!(int32_array.values(), &[5]);
+    }
+
+    #[test]
+    fn test_many_short_runs() {
+        const ROWS: usize = 1000;
+        let batch_size = 64;
+        let cache = Arc::new(RwLock::new(RowGroupCache::new(batch_size, usize::MAX)));
+        let reader = |role, metrics| {
+            let values = Box::new(MockArrayReader::new((0..ROWS as i32).collect()));
+            CachedArrayReader::new(values, Arc::clone(&cache), 0, role, metrics)
+        };
+        let mut producer = reader(CacheRole::Producer, ArrowReaderMetrics::disabled());
+        while producer.read_records(batch_size).unwrap() > 0 {
+            producer.consume_batch().unwrap();
+        }
+        let metrics = ArrowReaderMetrics::enabled();
+        let mut consumer = reader(CacheRole::Consumer, metrics.clone());
+        let (mut row, mut expected, mut actual) = (0, vec![], vec![]);
+        // Runs of up to 7 rows, some of which cross the end of a cached batch, taken out
+        // after a number of runs that is no divisor of the batch's.
+        for run in 0.. {
+            let length = (run * 5 % 7 + 1).min(ROWS - row);
+            if length == 0 {
+                break;
+            }
+            if run % 2 == 0 {
+                assert_eq!(consumer.read_records(length).unwrap(), length);
+                expected.extend(row as i32..(row + length) as i32);
+            } else {
+                assert_eq!(consumer.skip_records(length).unwrap(), length);
+            }
+            row += length;
+            if run % 11 == 10 || row == ROWS {
+                let batch = consumer.consume_batch().unwrap();
+                actual.extend_from_slice(batch.as_primitive::<Int32Type>().values());
+            }
+        }
+        assert_eq!(consumer.read_records(1).unwrap(), 0);
+        assert_eq!(actual, expected);
+        assert_eq!(metrics.records_read_from_cache(), Some(expected.len()));
+        assert_eq!(metrics.records_read_from_inner(), Some(0));
     }
 
     #[test]
