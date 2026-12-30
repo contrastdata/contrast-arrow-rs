@@ -207,7 +207,7 @@ impl SharedArrayReader {
         };
         if self.inner_position > first
             || !self.is_fetched(first..first + length)
-            || !self.cache.wants(&self.key, rows)
+            || !self.cache.wants(&self.key, rows, self.fetched.is_none())
         {
             return Ok(None);
         }
@@ -500,6 +500,8 @@ mod tests {
     struct Batches {
         kept: Mutex<HashMap<BatchKey, ArrayRef>>,
         wants: bool,
+        /// For each batch asked about, whether its whole chunk was read.
+        asked: Mutex<Vec<(usize, bool)>>,
     }
 
     impl ArrayCache for Batches {
@@ -507,7 +509,8 @@ mod tests {
             self.kept.lock().unwrap().get(key).cloned()
         }
 
-        fn wants(&self, _key: &BatchKey, _rows: usize) -> bool {
+        fn wants(&self, key: &BatchKey, _rows: usize, whole_chunk: bool) -> bool {
+            self.asked.lock().unwrap().push((key.batch, whole_chunk));
             self.wants
         }
 
@@ -579,6 +582,19 @@ mod tests {
             let rows = batch.as_primitive::<Int32Type>().iter().collect::<Vec<_>>();
             assert_eq!(rows, [12, 13, 17].map(number));
             assert_eq!(*decoded.lock().unwrap(), decoded_rows);
+        }
+    }
+
+    #[test]
+    fn a_cache_is_told_of_reads_of_whole_chunks() {
+        for fetched in [None, Some(std::iter::once(10..25).collect())] {
+            let cache = Arc::new(Batches::default());
+            let (mut reader, _) = reader(&cache, 25);
+            reader.fetched.clone_from(&fetched);
+            assert_eq!(reader.skip_records(12).unwrap(), 12);
+            assert_eq!(reader.read_records(2).unwrap(), 2);
+            let asked = std::mem::take(&mut *cache.asked.lock().unwrap());
+            assert_eq!(asked, [(1, fetched.is_none())]);
         }
     }
 
