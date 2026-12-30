@@ -618,7 +618,18 @@ const GROUP: usize = if cfg!(target_feature = "avx2") {
 ///
 /// This is similar to [`arrow_buffer::MutableBuffer::collect_bool`] but with
 /// the option to efficiently negate the result
-fn collect_bool(len: usize, neg: bool, f: impl Fn(usize) -> bool) -> BooleanBuffer {
+///
+/// With `avx2`, CPUs which have AVX2 run a version compiled for it, whatever the target
+/// of the build
+fn collect_bool(len: usize, neg: bool, avx2: bool, f: impl Fn(usize) -> bool) -> BooleanBuffer {
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    if avx2 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU has AVX2
+        return unsafe { collect_bool_avx2(len, neg, f) };
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+    let _ = avx2;
+
     let mut buffer = Vec::with_capacity(ceil(len, 64));
     let pack = |start: usize, len: usize| {
         let mut packed = 0;
@@ -645,6 +656,31 @@ fn collect_bool(len: usize, neg: bool, f: impl Fn(usize) -> bool) -> BooleanBuff
     BooleanBuffer::new(buffer.into(), 0, len)
 }
 
+/// [`collect_bool`] compiled for AVX2, which packs whole words
+///
+/// The loop is written out, as the calls of an iterator may not be inlined into a function
+/// with other target features
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[target_feature(enable = "avx2")]
+fn collect_bool_avx2(len: usize, neg: bool, f: impl Fn(usize) -> bool) -> BooleanBuffer {
+    let mut buffer = vec![0; ceil(len, 64)];
+    for (chunk, word) in buffer.iter_mut().enumerate() {
+        let start = chunk * 64;
+        let mut packed = 0;
+        if len - start >= 64 {
+            for bit_idx in 0..64 {
+                packed |= (f(start + bit_idx) as u64) << bit_idx;
+            }
+        } else {
+            for bit_idx in 0..len - start {
+                packed |= (f(start + bit_idx) as u64) << bit_idx;
+            }
+        }
+        *word = if neg { !packed } else { packed };
+    }
+    BooleanBuffer::new(buffer.into(), 0, len)
+}
+
 /// Applies `op` to possibly scalar `ArrayOrd`
 ///
 /// If l is scalar `l_s` will be `Some(idx)` where `idx` is the index of the scalar value in `l`
@@ -662,7 +698,7 @@ fn apply_op<T: ArrayOrd>(
     match (l_s, r_s) {
         (None, None) => {
             assert_eq!(l.len(), r.len());
-            collect_bool(l.len(), neg, |idx| unsafe {
+            collect_bool(l.len(), neg, T::AVX2, |idx| unsafe {
                 op(l.value_unchecked(idx), r.value_unchecked(idx))
             })
         }
@@ -673,11 +709,15 @@ fn apply_op<T: ArrayOrd>(
         }
         (Some(l_s), None) => {
             let v = l.value(l_s);
-            collect_bool(r.len(), neg, |idx| op(v, unsafe { r.value_unchecked(idx) }))
+            collect_bool(r.len(), neg, T::AVX2, |idx| {
+                op(v, unsafe { r.value_unchecked(idx) })
+            })
         }
         (None, Some(r_s)) => {
             let v = r.value(r_s);
-            collect_bool(l.len(), neg, |idx| op(unsafe { l.value_unchecked(idx) }, v))
+            collect_bool(l.len(), neg, T::AVX2, |idx| {
+                op(unsafe { l.value_unchecked(idx) }, v)
+            })
         }
     }
 }
@@ -692,7 +732,7 @@ fn apply_op_vectored<T: ArrayOrd>(
     op: impl Fn(T::Item, T::Item) -> bool,
 ) -> BooleanBuffer {
     assert_eq!(l_v.len(), r_v.len());
-    collect_bool(l_v.len(), neg, |idx| unsafe {
+    collect_bool(l_v.len(), neg, false, |idx| unsafe {
         let l_idx = *l_v.get_unchecked(idx);
         let r_idx = *r_v.get_unchecked(idx);
         op(l.value_unchecked(l_idx), r.value_unchecked(r_idx))
@@ -758,6 +798,9 @@ fn apply_op_ree_segments<T: ArrayOrd>(
 trait ArrayOrd {
     type Item: Copy;
 
+    /// Whether comparisons gain from AVX2 over the vectors that every x86-64 CPU has
+    const AVX2: bool = false;
+
     fn len(&self) -> usize;
 
     fn value(&self, idx: usize) -> Self::Item {
@@ -797,6 +840,10 @@ impl ArrayOrd for &BooleanArray {
 
 impl<T: ArrowNativeTypeOp> ArrayOrd for &[T] {
     type Item = T;
+
+    /// SSE2 holds only two values of 8 bytes, and does not compare such integers. Smaller
+    /// integers are faster in groups of 16, and larger ones do not vectorize.
+    const AVX2: bool = size_of::<T>() == 8;
 
     fn len(&self) -> usize {
         (*self).len()
@@ -1027,6 +1074,48 @@ mod tests {
     use arrow_buffer::{Buffer, ScalarBuffer};
 
     use super::*;
+
+    #[test]
+    fn test_collect_bool_lengths() {
+        // Every length up to three words, so that each remainder follows whole words
+        for len in 0..192 {
+            let values: Vec<i64> = (0..len as i64).map(|i| (i * 37) % 11 - 5).collect();
+            for neg in [false, true] {
+                let expected: BooleanBuffer = values.iter().map(|v| (*v < 1) != neg).collect();
+                let f = |i: usize| values[i] < 1;
+                for avx2 in [false, true] {
+                    assert_eq!(collect_bool(len, neg, avx2, f), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_compare_8_byte_values() {
+        fn check<T: ArrowNativeTypeOp>(values: &[T]) {
+            let shifted: Vec<T> = values.iter().skip(3).chain(&values[..3]).copied().collect();
+            let (l, r) = (values, shifted.as_slice());
+            for neg in [false, true] {
+                for op in [T::is_eq as fn(T, T) -> bool, T::is_lt] {
+                    let expected: BooleanBuffer =
+                        l.iter().zip(r).map(|(l, r)| op(*l, *r) != neg).collect();
+                    assert_eq!(apply_op(l, None, r, None, neg, op), expected);
+
+                    let expected: BooleanBuffer = l.iter().map(|l| op(*l, r[1]) != neg).collect();
+                    assert_eq!(apply_op(l, None, r, Some(1), neg, op), expected);
+
+                    let expected: BooleanBuffer = r.iter().map(|r| op(l[1], *r) != neg).collect();
+                    assert_eq!(apply_op(l, Some(1), r, None, neg, op), expected);
+                }
+            }
+        }
+        let integers = [i64::MIN, -1, 0, 1, i64::MAX, 1 << 32, 0, -(1 << 32)];
+        let integers: Vec<i64> = integers.into_iter().cycle().take(150).collect();
+        check(&integers);
+        check(&integers.iter().map(|v| *v as u64).collect::<Vec<_>>());
+        let floats = [f64::NAN, -f64::NAN, 0.0, -0.0, 1.5, f64::INFINITY, -1.5];
+        check(&floats.into_iter().cycle().take(150).collect::<Vec<_>>());
+    }
 
     #[test]
     fn test_null_dict() {
