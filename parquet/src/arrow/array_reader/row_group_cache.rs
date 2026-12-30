@@ -15,7 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use arrow_array::{Array, ArrayRef};
+use arrow_array::cast::AsArray;
+use arrow_array::types::ByteViewType;
+use arrow_array::{Array, ArrayRef, GenericByteViewArray};
 use arrow_schema::DataType;
 use std::collections::HashMap;
 
@@ -43,25 +45,45 @@ pub struct CacheKey {
     pub batch_id: BatchID,
 }
 
-fn get_array_memory_size_for_cache(array: &ArrayRef) -> usize {
+/// The most that [`size_of`] charges for `array`, which takes no look at its values.
+fn most_size_of(array: &dyn Array) -> usize {
     match array.data_type() {
-        // TODO: this is temporary workaround. It's very difficult to measure the actual memory usage of one StringViewArray,
-        // because the underlying buffer is shared with multiple StringViewArrays.
+        DataType::Utf8View => views_size(array.as_string_view(), usize::MAX),
+        DataType::BinaryView => views_size(array.as_binary_view(), usize::MAX),
+        _ => array.get_array_memory_size(),
+    }
+}
+
+/// What a batch counts for in the cache.
+///
+/// Arrays of views share their buffers with those of other batches, so each counts for the bytes
+/// that its views are of, though at most for its buffers: values that repeat share their bytes.
+fn size_of(array: &dyn Array) -> usize {
+    match array.data_type() {
         DataType::Utf8View => {
-            use arrow_array::cast::AsArray;
             let array = array.as_string_view();
-            array.len() * 16 + array.total_buffer_bytes_used() + std::mem::size_of_val(array)
+            views_size(array, array.total_buffer_bytes_used())
+        }
+        DataType::BinaryView => {
+            let array = array.as_binary_view();
+            views_size(array, array.total_buffer_bytes_used())
         }
         _ => array.get_array_memory_size(),
     }
 }
 
+fn views_size<T: ByteViewType>(array: &GenericByteViewArray<T>, used: usize) -> usize {
+    let buffers = array.data_buffers().iter().map(|buffer| buffer.len()).sum();
+    array.len() * 16 + used.min(buffers) + std::mem::size_of_val(array)
+}
+
 #[derive(Debug)]
 struct CacheEntry {
     array: ArrayRef,
-    // Sizing a string view array walks every view. Reuse the admission
-    // charge when evicting the batch instead of walking it under the lock.
+    /// What the batch counts for. Kept, as sizing an array of views walks each of them.
     size: usize,
+    /// Whether `size` is [`size_of`] the array, rather than [`most_size_of`] it.
+    sized: bool,
 }
 
 /// Row group cache that stores decoded arrow arrays at batch granularity
@@ -78,6 +100,8 @@ pub struct RowGroupCache {
     max_cache_bytes: usize,
     /// Current cache size in bytes
     current_cache_size: usize,
+    /// The number of batches that are not sized
+    unsized_batches: usize,
 }
 
 impl RowGroupCache {
@@ -88,17 +112,39 @@ impl RowGroupCache {
             batch_size,
             max_cache_bytes,
             current_cache_size: 0,
+            unsized_batches: 0,
         }
+    }
+
+    /// Sizes the batches that count for the most they can.
+    fn size_batches(&mut self) {
+        if self.unsized_batches == 0 {
+            return;
+        }
+        for entry in self.cache.values_mut().filter(|entry| !entry.sized) {
+            let size = size_of(&entry.array);
+            self.current_cache_size -= entry.size - size;
+            entry.size = size;
+            entry.sized = true;
+        }
+        self.unsized_batches = 0;
     }
 
     /// Inserts an array into the cache for the given column and starting row ID
     /// Returns true if the array was inserted, false if it would exceed the cache size limit
     pub fn insert(&mut self, column_idx: usize, batch_id: BatchID, array: ArrayRef) -> bool {
-        let array_size = get_array_memory_size_for_cache(&array);
-
-        // Check if adding this array would exceed the cache size limit
-        if self.current_cache_size + array_size > self.max_cache_bytes {
-            return false; // Cache is full, don't insert
+        // Sizing an array of views reads all of them, which the caller may never do, and which
+        // takes longer than to find them kept by a cache of batches. It is only done once what
+        // the batches can take at most does not fit.
+        let mut size = most_size_of(&array);
+        let mut sized = false;
+        if self.current_cache_size.saturating_add(size) > self.max_cache_bytes {
+            self.size_batches();
+            size = size_of(&array);
+            sized = true;
+            if self.current_cache_size.saturating_add(size) > self.max_cache_bytes {
+                return false; // Cache is full, don't insert
+            }
         }
 
         let key = CacheKey {
@@ -106,15 +152,10 @@ impl RowGroupCache {
             batch_id,
         };
 
-        let existing = self.cache.insert(
-            key,
-            CacheEntry {
-                array,
-                size: array_size,
-            },
-        );
+        let existing = self.cache.insert(key, CacheEntry { array, size, sized });
         assert!(existing.is_none());
-        self.current_cache_size += array_size;
+        self.current_cache_size += size;
+        self.unsized_batches += usize::from(!sized);
         true
     }
 
@@ -142,6 +183,7 @@ impl RowGroupCache {
         };
         if let Some(entry) = self.cache.remove(&key) {
             self.current_cache_size -= entry.size;
+            self.unsized_batches -= usize::from(!entry.sized);
             true
         } else {
             false
@@ -152,7 +194,7 @@ impl RowGroupCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::{ArrayRef, Int32Array};
+    use arrow_array::{ArrayRef, Int32Array, StringViewArray};
     use std::sync::Arc;
 
     #[test]
@@ -180,13 +222,12 @@ mod tests {
 
     #[test]
     fn eviction_restores_the_charge_for_string_views() {
-        use arrow_array::StringViewArray;
         let array: ArrayRef = Arc::new(StringViewArray::from(vec![
             Some("short"),
             None,
             Some("a value stored out of line"),
         ]));
-        let size = get_array_memory_size_for_cache(&array);
+        let size = size_of(&array);
         let mut cache = RowGroupCache::new(3, size);
         let first = BatchID { val: 0 };
         let next = BatchID { val: 1 };
@@ -196,6 +237,36 @@ mod tests {
         assert_eq!(cache.current_cache_size, 0);
         assert!(cache.insert(0, next, array));
         assert_eq!(cache.current_cache_size, size);
+    }
+
+    #[test]
+    fn batches_that_share_buffers_are_sized_once_they_may_not_fit() {
+        let value = |i: usize| format!("a value of row {i:04} stored out of line");
+        let whole = StringViewArray::from_iter_values((0..1000).map(value));
+        let views = |batch: usize| Arc::new(whole.slice(batch * 100, 100)) as ArrayRef;
+        let used = 100 * value(0).len();
+        let size = size_of(&views(0));
+        assert_eq!(size, 1600 + used + std::mem::size_of::<StringViewArray>());
+        let most = most_size_of(&views(0));
+        assert_eq!(most, size + 9 * used);
+
+        // As many batches fit as if each was sized.
+        let mut cache = RowGroupCache::new(100, 5 * size);
+        let mut kept = 0;
+        while kept < 10 && cache.insert(0, BatchID { val: kept }, views(kept)) {
+            kept += 1;
+        }
+        assert_eq!(kept, 5);
+        assert_eq!(cache.current_cache_size, 5 * size);
+        for val in 0..5 {
+            assert!(cache.remove(0, BatchID { val }));
+        }
+        assert_eq!((cache.current_cache_size, cache.unsized_batches), (0, 0));
+
+        // Where all surely fit, none is.
+        let mut cache = RowGroupCache::new(100, 10 * most);
+        assert!((0..10).all(|val| cache.insert(0, BatchID { val }, views(val))));
+        assert_eq!(cache.unsized_batches, 10);
     }
 
     #[test]
