@@ -3160,7 +3160,12 @@ mod test {
             self.0.lock().unwrap().get(key).cloned()
         }
 
-        fn wants(&self, _key: &crate::file::page_cache::BatchKey, _rows: usize) -> bool {
+        fn wants(
+            &self,
+            _key: &crate::file::page_cache::BatchKey,
+            _rows: usize,
+            _whole_chunk: bool,
+        ) -> bool {
             self.1
         }
 

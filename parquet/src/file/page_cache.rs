@@ -97,7 +97,11 @@ pub trait ArrayCache: Send + Sync + Debug {
 
     /// Whether to decode all of the batch under `key`, which the cache does not have, and offer
     /// it, although only `rows` of its rows are read now. Asked once per read of the batch.
-    fn wants(&self, _key: &BatchKey, _rows: usize) -> bool {
+    ///
+    /// `whole_chunk` tells that the reader had to fetch the column's whole chunk for these rows,
+    /// as the file has no offset index: the next read of them does so again unless their batch
+    /// is kept, and next to that, decoding the batch now costs little.
+    fn wants(&self, _key: &BatchKey, _rows: usize, _whole_chunk: bool) -> bool {
         false
     }
 
