@@ -49,8 +49,8 @@ use algebra::{
 };
 pub use boolean::MaskRunIter;
 use boolean::{
-    MaskSelection, boolean_mask_from_selectors, limit_mask, mask_has_at_least_runs, offset_mask,
-    split_off_mask, trim_mask,
+    MaskSelection, boolean_mask_from_selectors, last_set_bit_position, limit_mask,
+    mask_has_at_least_runs, offset_mask, split_off_mask, trim_mask,
 };
 #[cfg(test)]
 pub(crate) use cursor::MaskChunk;
@@ -288,16 +288,17 @@ impl RowSelection {
     pub(crate) fn auto_selection_strategy(&self, threshold: usize) -> RowSelectionStrategy {
         match &self.inner {
             RowSelectionInner::Selectors(selectors) => {
-                let (mut total_rows, mut selected_rows, mut run_count) = (0, 0, 0);
+                let (mut rows, mut run_count) = (SelectedSpan::default(), 0);
                 for selector in selectors.iter().filter(|selector| selector.row_count > 0) {
-                    total_rows += selector.row_count;
-                    selected_rows += if selector.skip { 0 } else { selector.row_count };
+                    match selector.skip {
+                        true => rows.skip(selector.row_count),
+                        false => rows.select(selector.row_count),
+                    }
                     run_count += 1;
                 }
 
                 if run_count == 0
-                    || auto_min_mask_runs(total_rows, selected_rows, threshold)
-                        .is_some_and(|min_runs| run_count >= min_runs)
+                    || (rows.min_mask_runs(threshold)).is_some_and(|min_runs| run_count >= min_runs)
                 {
                     RowSelectionStrategy::Mask
                 } else {
@@ -305,15 +306,13 @@ impl RowSelection {
                 }
             }
             RowSelectionInner::Mask(selection) => {
-                let selected_rows = selection.count();
                 let mask = selection.mask();
-                let total_rows = mask.len();
-
-                if total_rows == 0 {
+                if mask.is_empty() {
                     return RowSelectionStrategy::Mask;
                 }
 
-                match auto_min_mask_runs(total_rows, selected_rows, threshold) {
+                let rows = SelectedSpan::of_mask(mask, selection.count());
+                match rows.min_mask_runs(threshold) {
                     Some(min_runs) if mask_has_at_least_runs(mask, min_runs) => {
                         RowSelectionStrategy::Mask
                     }
@@ -370,8 +369,11 @@ impl RowSelection {
             return Self::from_boolean_buffer(BooleanBuffer::new_unset(0));
         }
 
-        let selected_rows = filters.iter().map(|filter| filter.true_count()).sum();
-        let Some(min_mask_runs) = auto_min_mask_runs(total_rows, selected_rows, threshold) else {
+        let mut rows = SelectedSpan::default();
+        for filter in filters.iter().filter(|filter| !filter.is_empty()) {
+            rows.append(SelectedSpan::of_mask(filter.values(), filter.true_count()));
+        }
+        let Some(min_mask_runs) = rows.min_mask_runs(threshold) else {
             return Self::from_filters(filters);
         };
 
@@ -776,6 +778,71 @@ impl RowSelection {
     }
 }
 
+/// How many rows a selection selects, and skips before, between and behind those.
+#[derive(Clone, Copy, Debug, Default)]
+struct SelectedSpan {
+    leading: usize,
+    selected: usize,
+    /// The skipped rows between the first and the last selected one.
+    between: usize,
+    trailing: usize,
+}
+
+impl SelectedSpan {
+    fn skip(&mut self, rows: usize) {
+        match self.selected {
+            0 => self.leading += rows,
+            _ => self.trailing += rows,
+        }
+    }
+
+    fn select(&mut self, rows: usize) {
+        self.selected += rows;
+        self.between += std::mem::take(&mut self.trailing);
+    }
+
+    /// Adds the rows of a selection behind these.
+    fn append(&mut self, next: Self) {
+        self.skip(next.leading);
+        if next.selected > 0 {
+            self.select(next.selected);
+            self.between += next.between;
+            self.trailing = next.trailing;
+        }
+    }
+
+    /// Of a mask with `selected` bits set.
+    fn of_mask(mask: &BooleanBuffer, selected: usize) -> Self {
+        let Some(last) = last_set_bit_position(mask) else {
+            return Self {
+                leading: mask.len(),
+                ..Self::default()
+            };
+        };
+        let leading = mask.set_indices().next().unwrap_or(last);
+        Self {
+            leading,
+            selected,
+            between: last + 1 - leading - selected,
+            trailing: mask.len() - last - 1,
+        }
+    }
+
+    /// How many runs make a mask worth it, see [`auto_min_mask_runs`]. No reader decodes the
+    /// rows before the first selected one and behind the last, so those count as a run each only.
+    fn min_mask_runs(self, threshold: usize) -> Option<usize> {
+        if self.selected == 0 {
+            return auto_min_mask_runs(self.leading, 0, threshold);
+        }
+        let ends = usize::from(self.leading > 0) + usize::from(self.trailing > 0);
+        if ends > 0 && self.between == 0 {
+            return None; // one range of rows, which is read as it is
+        }
+        let rows = self.selected + self.between;
+        Some(auto_min_mask_runs(rows, self.selected, threshold)? + ends)
+    }
+}
+
 /// Returns the minimum normalized run count for which the Auto selection policy
 /// would prefer a mask to RLE.
 ///
@@ -1065,6 +1132,24 @@ mod tests {
             RowSelectionStrategy::Selectors
         );
         assert_auto_equivalent(&scattered, 32, "scattered skips");
+        // As much in a part of the rows, of which the others cost nothing.
+        let around = BooleanArray::from(vec![false; 65_536]);
+        let mut part = vec![around.clone(), around.clone()];
+        part.extend(scattered.iter().cloned());
+        part.push(around.clone());
+        assert_eq!(
+            RowSelection::from_filters(&part).auto_selection_strategy(32),
+            RowSelectionStrategy::Mask
+        );
+        assert_auto_equivalent(&part, 32, "scattered skips in a part");
+        let whole = [around.clone(), BooleanArray::from(vec![true; 10]), around];
+        for filters in [&whole[..], &whole[1..], &whole[..2]] {
+            assert_eq!(
+                RowSelection::from_filters(filters).auto_selection_strategy(32),
+                RowSelectionStrategy::Selectors
+            );
+            assert_auto_equivalent(filters, 32, "one range");
+        }
         assert_auto_equivalent(&few, 32, "few skips");
         assert_auto_equivalent(&run31_filters, 32, "run31 below threshold");
         assert_auto_equivalent(&run32_filters, 32, "run32 equal to threshold");

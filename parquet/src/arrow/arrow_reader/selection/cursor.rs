@@ -671,7 +671,7 @@ mod tests {
         for (policy, expect_mask) in [
             (RowSelectionPolicy::Mask, true),
             (RowSelectionPolicy::Selectors, false),
-            (RowSelectionPolicy::Auto { threshold: 2 }, false),
+            (RowSelectionPolicy::Auto { threshold: 1 }, false),
             (RowSelectionPolicy::Auto { threshold: 3 }, true),
         ] {
             for selection in [
