@@ -28,6 +28,8 @@ use crate::errors::{ParquetError, Result};
 use crate::file::metadata::page_index::RowGroupPageIndex;
 use crate::file::metadata::thrift::PageHeader;
 use crate::file::page_cache::PageCache;
+#[cfg(feature = "arrow")]
+use crate::file::page_index::offset_index::OffsetIndexMetaData;
 use crate::file::page_index::offset_index::PageLocation;
 use crate::file::statistics;
 use crate::file::{
@@ -881,6 +883,56 @@ pub(crate) fn read_page_header_len_from_bytes(
     let header = context.read_page_header(&mut input, page_index, dictionary_page)?;
     let header_len = input.position() as usize;
     Ok((header_len, header))
+}
+
+/// The offset index of a column chunk of `rows` rows that is not encrypted, made from the headers of
+/// the pages in `data`, all of its bytes. `None` if they do not tell which rows the pages hold, as
+/// v1 pages of a repeated column, or are not laid out as an offset index tells: at most a
+/// dictionary page, and data pages up to the end.
+#[cfg(feature = "arrow")]
+pub(crate) fn offset_index_of_chunk(
+    data: &[u8],
+    column: &ColumnChunkMetaData,
+    rows: usize,
+) -> Option<OffsetIndexMetaData> {
+    let (start, length) = column.byte_range();
+    if data.len() as u64 != length {
+        return None;
+    }
+    let repeats = column.column_descr().max_rep_level() > 0;
+    let mut page_locations = vec![];
+    let (mut at, mut first_row) = (0, 0i64);
+    while at < data.len() {
+        let mut input = std::io::Cursor::new(&data[at..]);
+        let mut protocol = ThriftReadInputProtocol::new(&mut input);
+        let header = PageHeader::read_thrift_without_stats(&mut protocol).ok()?;
+        let page = input.position() as usize + usize::try_from(header.compressed_page_size).ok()?;
+        let (v1, v2) = (&header.data_page_header, &header.data_page_header_v2);
+        let page_rows = match (header.r#type, v1, v2) {
+            (PageType::DICTIONARY_PAGE, _, _) if at == 0 => None,
+            (PageType::DATA_PAGE, Some(v1), _) if !repeats => Some(v1.num_values),
+            (PageType::DATA_PAGE_V2, _, Some(v2)) => Some(v2.num_rows),
+            _ => return None,
+        };
+        if let Some(page_rows) = page_rows {
+            page_locations.push(PageLocation {
+                offset: i64::try_from(start + at as u64).ok()?,
+                compressed_page_size: i32::try_from(page).ok()?,
+                first_row_index: first_row,
+            });
+            // A page without rows would start at the same row as the next.
+            first_row += i64::from(u32::try_from(page_rows).ok().filter(|&rows| rows > 0)?);
+        }
+        at = at.checked_add(page)?;
+    }
+    let complete = at == data.len() && first_row == i64::try_from(rows).ok()?;
+    (complete && !page_locations.is_empty()).then(|| {
+        page_locations.shrink_to_fit();
+        OffsetIndexMetaData {
+            page_locations,
+            unencoded_byte_array_data_bytes: None,
+        }
+    })
 }
 
 #[cfg(not(feature = "encryption"))]

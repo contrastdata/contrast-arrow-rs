@@ -211,6 +211,8 @@ pub struct SharedBatches {
     /// The rows whose pages were fetched, as ranges in order that do not touch; all of them if
     /// `None`.
     pub fetched: Option<Vec<Range<usize>>>,
+    /// Whether the file has no offset index of the column: see [`ArrayCache::wants`].
+    pub whole_chunk: bool,
     /// How many rows of each batch the read selects; all of them if `None`.
     pub selected: Option<Arc<[usize]>>,
 }

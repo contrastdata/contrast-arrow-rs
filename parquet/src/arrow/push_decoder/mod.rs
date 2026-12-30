@@ -3145,13 +3145,14 @@ mod test {
         assert_eq!(cache.offers.load(Relaxed), offered);
     }
 
-    /// Decoded batches by their key, and nothing of the pages. The flag says whether it wants the
-    /// batches of which some rows are read.
+    /// Decoded batches by their key, and nothing of the pages. The flags say whether it wants the
+    /// batches of which some rows are read, and whether it says so before their pages are fetched.
     #[derive(Debug, Default)]
     struct KeptBatches(
         std::sync::Mutex<
             std::collections::HashMap<crate::file::page_cache::BatchKey, arrow_array::ArrayRef>,
         >,
+        bool,
         bool,
     );
 
@@ -3167,6 +3168,15 @@ mod test {
             _whole_chunk: bool,
         ) -> bool {
             self.1
+        }
+
+        fn will_want(
+            &self,
+            key: &crate::file::page_cache::BatchKey,
+            _rows: usize,
+            _whole_chunk: bool,
+        ) -> bool {
+            self.2 && !self.0.lock().unwrap().contains_key(key)
         }
 
         fn offer(&self, key: &crate::file::page_cache::BatchKey, batch: &ArrayRef) {
@@ -3332,7 +3342,8 @@ mod test {
     }
 
     /// With an offset index a selection fetches only the pages it needs. The batches of which all
-    /// pages were fetched are kept whole then, no others, and no more is requested for them.
+    /// pages were fetched are kept whole then, no others, and no more is requested for them. If the
+    /// cache says ahead that it will want them, all pages of the batches with a selected row are.
     #[test]
     fn test_decoder_keeps_batches_of_selected_pages() {
         use rand::{RngExt, SeedableRng, rngs::StdRng};
@@ -3382,17 +3393,20 @@ mod test {
             RowSelectionPolicy::Selectors,
             RowSelectionPolicy::default(),
         ] {
-            for selected in &selections {
+            for (selected, ahead) in selections.iter().flat_map(|s| [(s, false), (s, true)]) {
                 let any = |rows: Range<usize>| selected[rows].contains(&true);
                 let filter = BooleanArray::from(selected.clone());
                 let expected =
                     arrow_select::filter::filter_record_batch(&TEST_BATCH, &filter).unwrap();
-                let kept = Arc::new(KeptBatches(Default::default(), true));
+                let kept = Arc::new(KeptBatches(Default::default(), true, ahead));
                 let (rows, uncached) = decode(None, policy, &filter);
                 assert_eq!(rows, expected, "{policy:?}");
                 let (rows, requested) = decode(Some(&kept), policy, &filter);
                 assert_eq!(rows, expected, "{policy:?}");
-                assert_eq!(requested, uncached, "{policy:?}");
+                match ahead {
+                    false => assert_eq!(requested, uncached, "{policy:?}"),
+                    true => assert!(uncached.iter().all(|range| requested.contains(range))),
+                }
 
                 let mut complete = true;
                 for batch in 0..2 * GROUP.div_ceil(BATCH) {
@@ -3403,6 +3417,7 @@ mod test {
                     let whole = (start / PAGE..end.div_ceil(PAGE))
                         .all(|page| any(base + page * PAGE..base + (page + 1) * PAGE));
                     let read = any(base + start..base + end);
+                    let whole = whole || (ahead && read);
                     complete &= whole || !read;
                     for column in 0..3 {
                         let key = crate::file::page_cache::BatchKey {

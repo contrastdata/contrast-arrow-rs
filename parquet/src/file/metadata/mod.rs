@@ -53,6 +53,7 @@
 #[cfg(feature = "arrow")]
 mod dictionary;
 mod footer_tail;
+mod learned_pages;
 mod memory;
 mod options;
 pub mod page_index;
@@ -71,6 +72,7 @@ use crate::encryption::decrypt::FileDecryptor;
 use crate::errors::{ParquetError, Result};
 #[cfg(feature = "encryption")]
 use crate::file::column_crypto_metadata::ColumnCryptoMetaData;
+use crate::file::metadata::learned_pages::LearnedPages;
 pub(crate) use crate::file::metadata::memory::HeapSize;
 use crate::file::metadata::page_index::{PageIndex, PageIndexProvider, RowGroupPageIndex};
 #[cfg(feature = "encryption")]
@@ -128,6 +130,9 @@ pub struct ParquetMetaData {
     row_groups: Arc<Vec<RowGroupMetaData>>,
     /// Page level index for each page in each column chunk
     page_index: Option<Arc<dyn PageIndexProvider>>,
+    /// The page locations that readers learned, which clones share: see
+    /// [`Self::learn_page_locations`].
+    learned_pages: LearnedPages,
     /// Optional file decryptor
     #[cfg(feature = "encryption")]
     file_decryptor: Option<Box<FileDecryptor>>,
@@ -141,6 +146,7 @@ impl ParquetMetaData {
             file_metadata,
             row_groups: Arc::new(row_groups),
             page_index: None,
+            learned_pages: LearnedPages::default(),
             #[cfg(feature = "encryption")]
             file_decryptor: None,
         }
@@ -158,6 +164,19 @@ impl ParquetMetaData {
         self.into()
     }
 
+    /// This metadata with `file_metadata` in place of its own, which must describe the same column
+    /// chunks, such as with other logical types. It shares the rest with this one, as a clone does.
+    pub fn with_file_metadata(&self, file_metadata: FileMetaData) -> Self {
+        Self {
+            file_metadata,
+            row_groups: Arc::clone(&self.row_groups),
+            page_index: self.page_index.clone(),
+            learned_pages: self.learned_pages.clone(),
+            #[cfg(feature = "encryption")]
+            file_decryptor: self.file_decryptor.clone(),
+        }
+    }
+
     /// Returns file metadata as reference.
     pub fn file_metadata(&self) -> &FileMetaData {
         &self.file_metadata
@@ -167,6 +186,19 @@ impl ParquetMetaData {
     #[cfg(feature = "encryption")]
     pub(crate) fn file_decryptor(&self) -> Option<&FileDecryptor> {
         self.file_decryptor.as_deref()
+    }
+
+    /// Whether the file has encrypted parts.
+    #[cfg(feature = "arrow")]
+    pub(crate) fn is_encrypted(&self) -> bool {
+        #[cfg(feature = "encryption")]
+        {
+            self.file_decryptor.is_some()
+        }
+        #[cfg(not(feature = "encryption"))]
+        {
+            false
+        }
     }
 
     /// Returns number of row groups in this file.
@@ -213,9 +245,70 @@ impl ParquetMetaData {
         self.page_index.as_ref()
     }
 
-    /// Returns a [`RowGroupPageIndex`] for a specific row group
+    /// Returns a [`RowGroupPageIndex`] for a specific row group, with the offset indexes learned
+    /// as its column chunks were read (see [`Self::learn_page_locations`])
     pub fn page_index_for_row_group(&self, row_group_idx: usize) -> RowGroupPageIndex {
         RowGroupPageIndex::new(row_group_idx, self.page_index.clone())
+            .with_learned_pages(self.learned_pages.clone())
+    }
+
+    /// Keep the page locations of the column chunks that the file has no offset index of, as
+    /// readers that use this metadata, or a clone of it, read them whole.
+    ///
+    /// Many writers write no offset index, so that a reader of some rows of a row group fetches
+    /// its column chunks whole. The headers of a chunk's pages tell the same, and a reader that
+    /// holds the whole chunk finds them at once. Later reads then fetch only the pages of the rows
+    /// they select. This is for metadata that is kept to read the file again, such as in a cache.
+    ///
+    /// Encrypted column chunks are not learned, nor are those of a repeated column in v1 pages,
+    /// whose headers do not tell the rows they hold.
+    pub fn learn_page_locations(&self) {
+        self.learned_pages.enable(&self.row_groups);
+    }
+
+    /// The offset index of a column chunk: the file's, if it was read, or the one learned as the
+    /// chunk was read (see [`Self::learn_page_locations`]), which [`Self::page_index`] does not
+    /// have.
+    pub fn offset_index(
+        &self,
+        row_group_idx: usize,
+        column_idx: usize,
+    ) -> Option<&OffsetIndexMetaData> {
+        self.page_index
+            .as_ref()
+            .and_then(|page_index| page_index.offset_index(row_group_idx, column_idx))
+            .or_else(|| self.learned_pages.offset_index(row_group_idx, column_idx))
+    }
+
+    /// Whether [`Self::offset_index`] may tell the pages of a column chunk once it is read whole.
+    pub fn learns_page_locations(&self, row_group_idx: usize, column_idx: usize) -> bool {
+        self.offset_index(row_group_idx, column_idx).is_none()
+            && self.learned_pages.wants(row_group_idx, column_idx)
+    }
+
+    /// The column chunks whose page locations were learned in this process, of any file (see
+    /// [`Self::learn_page_locations`]). While it stays the same, so does what
+    /// [`Self::offset_index`] tells of any metadata.
+    pub fn learned_column_chunks() -> u64 {
+        LearnedPages::count()
+    }
+
+    /// [`Self::page_index_for_row_group`], if a column chunk of the row group may have an offset
+    /// index.
+    #[cfg(feature = "arrow")]
+    pub(crate) fn offset_indexes_for_row_group(
+        &self,
+        row_group_idx: usize,
+    ) -> Option<RowGroupPageIndex> {
+        let of_file = self.page_index.as_ref();
+        (of_file.is_some_and(|page_index| page_index.has_offset_indexes())
+            || self.learned_pages.any(row_group_idx))
+        .then(|| self.page_index_for_row_group(row_group_idx))
+    }
+
+    #[cfg(feature = "arrow")]
+    pub(crate) fn learned_pages(&self) -> &LearnedPages {
+        &self.learned_pages
     }
 
     /// Estimate of the bytes allocated to store `ParquetMetadata`
@@ -259,6 +352,7 @@ impl ParquetMetaData {
             + self.file_metadata.heap_size()
             + self.row_groups.heap_size()
             + page_index_size
+            + self.learned_pages.heap_size()
             + encryption_size
     }
 
@@ -2086,9 +2180,9 @@ mod tests {
 
         // Base size without page index
         #[cfg(not(feature = "encryption"))]
-        let base_expected_size = 2790;
+        let base_expected_size = 2846;
         #[cfg(feature = "encryption")]
-        let base_expected_size = 2958;
+        let base_expected_size = 3014;
 
         assert_eq!(parquet_meta.memory_size(), base_expected_size);
 
@@ -2123,9 +2217,9 @@ mod tests {
 
         // Size with page index (includes Arc overhead plus PageIndex heap size)
         #[cfg(not(feature = "encryption"))]
-        let bigger_expected_size = 3304;
+        let bigger_expected_size = 3360;
         #[cfg(feature = "encryption")]
-        let bigger_expected_size = 3472;
+        let bigger_expected_size = 3528;
 
         // more set fields means more memory usage
         assert!(bigger_expected_size > base_expected_size);
@@ -2172,7 +2266,7 @@ mod tests {
             .set_row_groups(row_group_meta.clone())
             .build();
 
-        let base_expected_size = 2066;
+        let base_expected_size = 2122;
         assert_eq!(parquet_meta_data.memory_size(), base_expected_size);
 
         let footer_key = b"0123456789012345";
@@ -2198,7 +2292,7 @@ mod tests {
             .set_file_decryptor(Some(decryptor))
             .build();
 
-        let expected_size_with_decryptor = 3080;
+        let expected_size_with_decryptor = 3136;
         assert!(expected_size_with_decryptor > base_expected_size);
 
         assert_eq!(

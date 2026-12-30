@@ -370,9 +370,9 @@ fn test_page_index_sizes() {
     let metadata = reader.finish().unwrap();
     assert!(metadata.page_index().is_none());
     #[cfg(not(feature = "encryption"))]
-    assert_eq!(metadata.memory_size(), 7417);
+    assert_eq!(metadata.memory_size(), 7473);
     #[cfg(feature = "encryption")]
-    assert_eq!(metadata.memory_size(), 7841);
+    assert_eq!(metadata.memory_size(), 7897);
 
     // full index
     let mut reader = ParquetMetaDataReader::new().with_page_index_policy(PageIndexPolicy::Required);
@@ -382,9 +382,9 @@ fn test_page_index_sizes() {
     let metadata = reader.finish().unwrap();
     assert!(metadata.page_index().is_some());
     #[cfg(not(feature = "encryption"))]
-    assert_eq!(metadata.memory_size(), 13921);
+    assert_eq!(metadata.memory_size(), 13977);
     #[cfg(feature = "encryption")]
-    assert_eq!(metadata.memory_size(), 14345);
+    assert_eq!(metadata.memory_size(), 14401);
 
     // populate column 0 for column index and all columns for offset index
     let mut reader = ParquetMetaDataReader::new()
@@ -397,9 +397,9 @@ fn test_page_index_sizes() {
     let metadata = reader.finish().unwrap();
     assert!(metadata.page_index().is_some());
     #[cfg(not(feature = "encryption"))]
-    assert_eq!(metadata.memory_size(), 12800);
+    assert_eq!(metadata.memory_size(), 12856);
     #[cfg(feature = "encryption")]
-    assert_eq!(metadata.memory_size(), 13224);
+    assert_eq!(metadata.memory_size(), 13280);
 
     // populate column 0 for column index and columns 0 & 2 for the offset index
     let mut reader = ParquetMetaDataReader::new()
@@ -412,9 +412,9 @@ fn test_page_index_sizes() {
     let metadata = reader.finish().unwrap();
     assert!(metadata.page_index().is_some());
     #[cfg(not(feature = "encryption"))]
-    assert_eq!(metadata.memory_size(), 12080);
+    assert_eq!(metadata.memory_size(), 12136);
     #[cfg(feature = "encryption")]
-    assert_eq!(metadata.memory_size(), 12504);
+    assert_eq!(metadata.memory_size(), 12560);
 
     // populate only row group 1, column index gets column 0, offset index gets
     // columns 0 and 2.
@@ -428,7 +428,7 @@ fn test_page_index_sizes() {
     let metadata = reader.finish().unwrap();
     assert!(metadata.page_index().is_some());
     #[cfg(not(feature = "encryption"))]
-    assert_eq!(metadata.memory_size(), 11350);
+    assert_eq!(metadata.memory_size(), 11406);
     #[cfg(feature = "encryption")]
-    assert_eq!(metadata.memory_size(), 11774);
+    assert_eq!(metadata.memory_size(), 11830);
 }

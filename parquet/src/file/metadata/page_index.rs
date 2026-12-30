@@ -17,6 +17,7 @@
 
 //! Page Index structures for efficient page-level skipping
 
+use crate::file::metadata::learned_pages::LearnedPages;
 use crate::file::metadata::memory::HeapSize;
 use crate::file::page_index::{
     column_index::ColumnIndexMetaData,
@@ -268,6 +269,7 @@ pub trait PageIndexProvider: Send + Sync + std::fmt::Debug {
 pub struct RowGroupPageIndex {
     row_group_idx: usize,
     page_index: Option<Arc<dyn PageIndexProvider>>,
+    learned_pages: LearnedPages,
 }
 
 impl RowGroupPageIndex {
@@ -281,7 +283,14 @@ impl RowGroupPageIndex {
         Self {
             row_group_idx,
             page_index,
+            learned_pages: LearnedPages::default(),
         }
+    }
+
+    /// Also tells the page locations in `learned_pages`, of column chunks without an offset index.
+    pub(crate) fn with_learned_pages(mut self, learned_pages: LearnedPages) -> Self {
+        self.learned_pages = learned_pages;
+        self
     }
 
     /// Returns the column index for a specific column in this row group
@@ -318,8 +327,12 @@ impl RowGroupPageIndex {
     /// * [`PageIndexProvider::offset_index`] for more details on offset indexes
     pub fn offset_index(&self, column_idx: usize) -> Option<&OffsetIndexMetaData> {
         self.page_index
-            .as_ref()?
-            .offset_index(self.row_group_idx, column_idx)
+            .as_ref()
+            .and_then(|page_index| page_index.offset_index(self.row_group_idx, column_idx))
+            .or_else(|| {
+                self.learned_pages
+                    .offset_index(self.row_group_idx, column_idx)
+            })
     }
 
     /// Returns the physical locations of all data pages for a specific column in this row group
@@ -358,8 +371,9 @@ impl RowGroupPageIndex {
     /// * [`PageIndexProvider::num_data_pages`] for more details
     pub fn num_data_pages(&self, column_idx: usize) -> Option<usize> {
         self.page_index
-            .as_ref()?
-            .num_data_pages(self.row_group_idx, column_idx)
+            .as_ref()
+            .and_then(|page_index| page_index.num_data_pages(self.row_group_idx, column_idx))
+            .or_else(|| Some(self.page_locations(column_idx)?.len()))
     }
 }
 

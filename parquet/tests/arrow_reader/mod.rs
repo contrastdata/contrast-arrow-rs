@@ -49,6 +49,7 @@ mod int96_stats_roundtrip;
 mod invalid_utf8;
 mod io;
 mod large_string_overflow;
+mod learned_pages;
 mod legacy_fixed_len_byte_array;
 mod page_index;
 mod parquet_testing;

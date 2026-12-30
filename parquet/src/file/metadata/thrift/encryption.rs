@@ -299,6 +299,7 @@ pub(crate) fn parquet_metadata_with_encryption(
         mut file_metadata,
         row_groups,
         page_index: _,
+        learned_pages: _,
         file_decryptor: _,
     } = parquet_meta;
 
