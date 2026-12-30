@@ -557,17 +557,27 @@ const MAX_SKIP_BUFFER_VALUES: usize = 64;
 /// left in the bit reader still start on a byte.
 const MAX_DECODED_AHEAD: usize = 1024;
 
-/// Writes the running sum of `last_value` and `delta` of each of `deltas` to `values`, and
-/// returns the last.
+/// Writes the running sum of `last_value` and of each of `deltas` plus `min_delta` to `values`,
+/// which are as many, and returns the last.
 #[inline(always)]
-fn add_deltas<T: WrappingAdd + Copy, S: Slot<T>>(
+fn add_deltas<T: BitPacking + WrappingAdd + Copy, S: Slot<T>>(
     values: &mut [S],
     deltas: &[T],
+    min_delta: T,
     mut last_value: T,
-    delta: impl Fn(T) -> T,
 ) -> T {
-    let mut add = |value: &mut S, remainder: &T| {
-        last_value = delta(*remainder).wrapping_add(&last_value);
+    #[cfg(target_arch = "x86_64")]
+    let (values, deltas) = {
+        let added = match std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: the CPU has AVX2.
+            true => unsafe { avx2::add_deltas(values, deltas, min_delta, &mut last_value) },
+            false => 0,
+        };
+        (&mut values[added..], &deltas[added..])
+    };
+
+    let mut add = |value: &mut S, delta: &T| {
+        last_value = delta.wrapping_add(&min_delta).wrapping_add(&last_value);
         value.store(last_value);
     };
     // In blocks of fixed size, whose loop is unrolled.
@@ -578,6 +588,79 @@ fn add_deltas<T: WrappingAdd + Copy, S: Slot<T>>(
     }
     rest.iter_mut().zip(delta_rest).for_each(|(v, d)| add(v, d));
     last_value
+}
+
+/// A sum that runs over one value after the other takes at least the time of one addition per
+/// value. Here the sums within a vector are computed on their own, so that only one addition per
+/// vector waits for the vector before.
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use super::{BitPacking, Slot};
+    use std::arch::x86_64::*;
+
+    /// Does what [`super::add_deltas`] does for the whole vectors of values at the start of
+    /// `values`, sets `last_value` to the last of them, and returns their number. This is 0 for
+    /// types other than integers of 4 and 8 bytes.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn add_deltas<T: BitPacking, S: Slot<T>>(
+        values: &mut [S],
+        deltas: &[T],
+        min_delta: T,
+        last_value: &mut T,
+    ) -> usize {
+        const { assert!(size_of::<S>() == size_of::<T>()) };
+        match size_of::<T>() {
+            4 => {
+                let (vectors, _) = values.as_chunks_mut::<8>();
+                let (deltas, _) = deltas.as_chunks::<8>();
+                let min_delta = _mm256_set1_epi32(min_delta.to_u64() as i32);
+                let mut last = _mm256_set1_epi32(last_value.to_u64() as i32);
+                for (values, deltas) in vectors.iter_mut().zip(deltas) {
+                    // SAFETY: the array holds eight integers of 4 bytes.
+                    let sums = unsafe { _mm256_loadu_si256(deltas.as_ptr().cast()) };
+                    let sums = _mm256_add_epi32(sums, min_delta);
+                    let sums = _mm256_add_epi32(sums, _mm256_slli_si256::<4>(sums));
+                    let sums = _mm256_add_epi32(sums, _mm256_slli_si256::<8>(sums));
+                    // The sum of the lower half, which the upper half's values lack
+                    let lower = _mm256_permute2x128_si256::<0x08>(sums, sums);
+                    let sums = _mm256_add_epi32(sums, _mm256_shuffle_epi32::<0xff>(lower));
+                    // The last sum is added up on its own, so that the next vector waits for one
+                    // addition only
+                    let total = _mm256_permutevar8x32_epi32(sums, _mm256_set1_epi32(7));
+                    let sums = _mm256_add_epi32(sums, last);
+                    // SAFETY: the array has the bytes of eight `T`, and is written as those
+                    // (`Slot`).
+                    unsafe { _mm256_storeu_si256(values.as_mut_ptr().cast(), sums) };
+                    last = _mm256_add_epi32(last, total);
+                }
+                *last_value = T::from_u64(_mm256_extract_epi32::<0>(last) as u64);
+                vectors.len().min(deltas.len()) * 8
+            }
+            8 => {
+                let (vectors, _) = values.as_chunks_mut::<4>();
+                let (deltas, _) = deltas.as_chunks::<4>();
+                let min_delta = _mm256_set1_epi64x(min_delta.to_u64() as i64);
+                let mut last = _mm256_set1_epi64x(last_value.to_u64() as i64);
+                for (values, deltas) in vectors.iter_mut().zip(deltas) {
+                    // SAFETY: the array holds four integers of 8 bytes.
+                    let sums = unsafe { _mm256_loadu_si256(deltas.as_ptr().cast()) };
+                    let sums = _mm256_add_epi64(sums, min_delta);
+                    let sums = _mm256_add_epi64(sums, _mm256_slli_si256::<8>(sums));
+                    let lower = _mm256_permute2x128_si256::<0x08>(sums, sums);
+                    let sums = _mm256_add_epi64(sums, _mm256_unpackhi_epi64(lower, lower));
+                    let total = _mm256_permute4x64_epi64::<0xff>(sums);
+                    let sums = _mm256_add_epi64(sums, last);
+                    // SAFETY: the array has the bytes of four `T`, and is written as those
+                    // (`Slot`).
+                    unsafe { _mm256_storeu_si256(values.as_mut_ptr().cast(), sums) };
+                    last = _mm256_add_epi64(last, total);
+                }
+                *last_value = T::from_u64(_mm256_extract_epi64::<0>(last) as u64);
+                vectors.len().min(deltas.len()) * 4
+            }
+            _ => 0,
+        }
+    }
 }
 
 /// The deltas a [`DeltaBitPackDecoder`] unpacks at a time.
@@ -814,15 +897,7 @@ where
                 // It is OK for deltas to contain "overflowed" values after encoding,
                 // e.g. i64::MAX - i64::MIN, so we use `wrapping_add` to "overflow" again and
                 // restore original value.
-                let last_value = self.last_value;
-                self.last_value = if min_delta == 0 {
-                    add_deltas(values, deltas, last_value, |delta| delta)
-                } else {
-                    let min_delta = self.min_delta;
-                    add_deltas(values, deltas, last_value, |delta| {
-                        delta.wrapping_add(&min_delta)
-                    })
-                };
+                self.last_value = add_deltas(values, deltas, self.min_delta, self.last_value);
             }
         }
         self.mini_block_remaining -= count;
@@ -1918,6 +1993,46 @@ mod tests {
             BoolType::gen_vec(-1, 126),
         ];
         test_rle_value_decode::<BoolType>(data);
+    }
+
+    /// The sums of up to 70 deltas are those of a loop over them, also where they overflow.
+    #[test]
+    fn test_add_deltas() {
+        fn check<T>(random: impl Fn(&mut StdRng) -> T)
+        where
+            T: BitPacking + WrappingAdd + Copy + PartialEq + std::fmt::Debug + Default,
+        {
+            let mut rng = StdRng::seed_from_u64(7);
+            for len in 0..=70 {
+                let deltas: Vec<T> = (0..len).map(|_| random(&mut rng)).collect();
+                for min_delta in [T::default(), random(&mut rng)] {
+                    let first = random(&mut rng);
+                    let mut last = first;
+                    let expected: Vec<T> = deltas
+                        .iter()
+                        .map(|delta| {
+                            last = last.wrapping_add(delta).wrapping_add(&min_delta);
+                            last
+                        })
+                        .collect();
+
+                    let mut values = vec![T::default(); len];
+                    assert_eq!(add_deltas(&mut values, &deltas, min_delta, first), last);
+                    assert_eq!(values, expected);
+
+                    let mut values = Vec::with_capacity(len);
+                    let slots = &mut values.spare_capacity_mut()[..len];
+                    assert_eq!(add_deltas(slots, &deltas, min_delta, first), last);
+                    // SAFETY: `add_deltas` wrote to all `len` slots.
+                    unsafe { values.set_len(len) };
+                    assert_eq!(values, expected);
+                }
+            }
+        }
+        check::<i32>(|rng| rng.random());
+        check::<i64>(|rng| rng.random());
+        check::<i32>(|rng| rng.random_range(0..100));
+        check::<i64>(|rng| rng.random_range(0..100));
     }
 
     #[test]
