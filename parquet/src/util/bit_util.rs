@@ -23,7 +23,8 @@ use crate::data_type::{AsBytes, ByteArray, FixedLenByteArray, Int96};
 use crate::errors::{ParquetError, Result};
 use crate::util::bit_pack::{
     no_groups, pack8, pack8_blocks, pack16, pack16_blocks, pack32, pack32_blocks, pack64,
-    pack64_blocks, unpack8, unpack16, unpack32, unpack32_groups, unpack64, unpack64_groups,
+    pack64_blocks, unpack8, unpack16, unpack16_groups, unpack32, unpack32_groups, unpack64,
+    unpack64_groups,
 };
 
 #[inline]
@@ -232,7 +233,7 @@ macro_rules! bit_packing_delegate {
 from_le_bytes! { u8, u16, u32, u64, i8, i16, i32, i64 }
 bit_packing!(
     u8 => (unpack8, no_groups, pack8, pack8_blocks),
-    u16 => (unpack16, no_groups, pack16, pack16_blocks),
+    u16 => (unpack16, unpack16_groups, pack16, pack16_blocks),
     u32 => (unpack32, unpack32_groups, pack32, pack32_blocks)
 );
 

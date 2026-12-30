@@ -100,6 +100,20 @@ pub fn no_groups<T>(_input: &[u8], _output: &mut [T], _num_bits: usize) -> usize
     0
 }
 
+/// As [`unpack32_groups`], for values of 16 bits.
+#[inline]
+pub fn unpack16_groups(input: &[u8], output: &mut [u16], num_bits: usize) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    if output.len() >= 8
+        && (1..16).contains(&num_bits)
+        && std::arch::is_x86_feature_detected!("avx2")
+    {
+        // SAFETY: the CPU has AVX2.
+        return unsafe { avx2::unpack_narrow_u16(input, output, num_bits) };
+    }
+    no_groups(input, output, num_bits)
+}
+
 /// Unpacks groups of 8 values of `num_bits` bits from the start of `input` to `output` with the
 /// vector instructions of the CPU, and returns the number of values, which can be 0 and less
 /// than there are.
@@ -276,6 +290,23 @@ mod avx2 {
             );
         }
         groups * 8
+    }
+
+    /// For values of up to 16 bits.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn unpack_narrow_u16(input: &[u8], output: &mut [u16], num_bits: usize) -> usize {
+        let (output, _) = output.as_chunks_mut::<8>();
+        unpack_narrow(input, output.len(), num_bits, |group, values| {
+            let low = _mm256_castsi256_si128(values);
+            let high = _mm256_extracti128_si256::<1>(values);
+            // SAFETY: the array has 16 bytes.
+            unsafe {
+                _mm_storeu_si128(
+                    output[group].as_mut_ptr().cast(),
+                    _mm_packus_epi32(low, high),
+                )
+            }
+        })
     }
 
     #[target_feature(enable = "avx2")]
@@ -471,6 +502,17 @@ mod tests {
                         assert_eq!(narrow, expected, "{num_bits} bits, value {i} of {len}");
                     }
 
+                    let mut half = vec![u16::MAX; len];
+                    let unpacked_half = unpack16_groups(input, &mut half, num_bits);
+                    assert!(unpacked_half.is_multiple_of(8) && unpacked_half <= len);
+                    for (i, &half) in half.iter().enumerate() {
+                        let expected = match i < unpacked_half {
+                            true => value(i, num_bits) as u16,
+                            false => u16::MAX,
+                        };
+                        assert_eq!(half, expected, "{num_bits} bits, value {i} of {len}");
+                    }
+
                     #[cfg(target_arch = "x86_64")]
                     if std::arch::is_x86_feature_detected!("avx2") && spare >= 16 {
                         let whole = |max| match (1..=max).contains(&num_bits) {
@@ -482,6 +524,7 @@ mod tests {
                             _ => whole(avx2::MAX_NARROW_BITS),
                         };
                         assert_eq!(unpacked, expected);
+                        assert_eq!(unpacked_half, whole(15));
                         assert_eq!(
                             unpack64_groups(input, &mut wide, num_bits),
                             whole(avx2::MAX_WIDE_BITS)
