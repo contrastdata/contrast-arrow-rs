@@ -52,9 +52,7 @@ use boolean::{
     MaskSelection, boolean_mask_from_selectors, last_set_bit_position, limit_mask,
     mask_has_at_least_runs, offset_mask, split_off_mask, trim_mask,
 };
-#[cfg(test)]
-pub(crate) use cursor::MaskChunk;
-pub(crate) use cursor::{BatchEnds, LoadedRowRanges, MaskCursor, RowSelectionStrategy};
+pub(crate) use cursor::{BatchEnds, LoadedRowRanges, MaskChunk, MaskCursor, RowSelectionStrategy};
 pub use cursor::{RowSelectionCursor, RowSelectionPolicy};
 use ranges::{
     expand_to_batch_boundaries_from_selectors, scan_ranges_from_mask, scan_ranges_from_selectors,
@@ -288,18 +286,11 @@ impl RowSelection {
     pub(crate) fn auto_selection_strategy(&self, threshold: usize) -> RowSelectionStrategy {
         match &self.inner {
             RowSelectionInner::Selectors(selectors) => {
-                let (mut rows, mut run_count) = (SelectedSpan::default(), 0);
-                for selector in selectors.iter().filter(|selector| selector.row_count > 0) {
-                    match selector.skip {
-                        true => rows.skip(selector.row_count),
-                        false => rows.select(selector.row_count),
-                    }
-                    run_count += 1;
-                }
-
-                if run_count == 0
-                    || (rows.min_mask_runs(threshold)).is_some_and(|min_runs| run_count >= min_runs)
-                {
+                let run_count = (selectors.iter())
+                    .filter(|selector| selector.row_count > 0)
+                    .count();
+                let min_runs = || self.selected_span().min_mask_runs(threshold);
+                if run_count == 0 || min_runs().is_some_and(|min_runs| run_count >= min_runs) {
                     RowSelectionStrategy::Mask
                 } else {
                     RowSelectionStrategy::Selectors
@@ -311,13 +302,31 @@ impl RowSelection {
                     return RowSelectionStrategy::Mask;
                 }
 
-                let rows = SelectedSpan::of_mask(mask, selection.count());
-                match rows.min_mask_runs(threshold) {
+                match self.selected_span().min_mask_runs(threshold) {
                     Some(min_runs) if mask_has_at_least_runs(mask, min_runs) => {
                         RowSelectionStrategy::Mask
                     }
                     _ => RowSelectionStrategy::Selectors,
                 }
+            }
+        }
+    }
+
+    /// The rows it selects and skips.
+    pub(crate) fn selected_span(&self) -> SelectedSpan {
+        match &self.inner {
+            RowSelectionInner::Selectors(selectors) => {
+                let mut rows = SelectedSpan::default();
+                for selector in selectors.iter().filter(|selector| selector.row_count > 0) {
+                    match selector.skip {
+                        true => rows.skip(selector.row_count),
+                        false => rows.select(selector.row_count),
+                    }
+                }
+                rows
+            }
+            RowSelectionInner::Mask(selection) => {
+                SelectedSpan::of_mask(selection.mask(), selection.count())
             }
         }
     }
@@ -780,11 +789,11 @@ impl RowSelection {
 
 /// How many rows a selection selects, and skips before, between and behind those.
 #[derive(Clone, Copy, Debug, Default)]
-struct SelectedSpan {
+pub(crate) struct SelectedSpan {
     leading: usize,
-    selected: usize,
+    pub(crate) selected: usize,
     /// The skipped rows between the first and the last selected one.
-    between: usize,
+    pub(crate) between: usize,
     trailing: usize,
 }
 

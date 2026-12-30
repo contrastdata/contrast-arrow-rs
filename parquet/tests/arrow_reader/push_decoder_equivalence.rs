@@ -32,7 +32,7 @@ use arrow_array::{
     Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, RecordBatchReader, StringArray,
     StructArray,
 };
-use arrow_schema::{DataType, Field, SchemaRef};
+use arrow_schema::{ArrowError, DataType, Field, SchemaRef};
 use arrow_select::concat::concat_batches;
 use bytes::Bytes;
 use parquet::DecodeResult;
@@ -291,10 +291,28 @@ impl PredicateSpec {
     }
 }
 
-/// Apply the options of a [`Scan`] to an `ArrowReaderBuilder`. A macro,
-/// because the builders of the two readers have different types.
+/// A predicate that may be given rows that a selection skips.
+struct OfSkippedRows(Box<dyn ArrowPredicate>);
+
+impl ArrowPredicate for OfSkippedRows {
+    fn projection(&self) -> &ProjectionMask {
+        self.0.projection()
+    }
+
+    fn evaluate(&mut self, batch: RecordBatch) -> Result<BooleanArray, ArrowError> {
+        self.0.evaluate(batch)
+    }
+
+    fn takes_skipped_rows(&self) -> bool {
+        true
+    }
+}
+
+/// Apply the options of a [`Scan`] to an `ArrowReaderBuilder`, whose
+/// predicates may be given skipped rows if `$skipped`. A macro, because the
+/// builders of the two readers have different types.
 macro_rules! apply_options {
-    ($scan:expr, $builder:expr) => {{
+    ($scan:expr, $builder:expr, $skipped:expr) => {{
         let scan: &Scan = $scan;
         let mut builder = $builder;
         if let Some(batch_size) = scan.batch_size {
@@ -322,7 +340,11 @@ macro_rules! apply_options {
             builder = builder.with_max_predicate_cache_size(size);
         }
         if !scan.predicates.is_empty() {
-            let predicates = scan.predicates.iter().map(|p| p.build()).collect();
+            let predicates = scan.predicates.iter().map(|p| match $skipped {
+                true => Box::new(OfSkippedRows(p.build())),
+                false => p.build(),
+            });
+            let predicates = predicates.collect();
             builder = builder.with_row_filter(RowFilter::new(predicates));
         }
         builder
@@ -344,6 +366,8 @@ struct Scan {
     offset: Option<usize>,
     /// Built again for each reader, as predicates have state.
     predicates: Vec<PredicateSpec>,
+    /// Whether the push decoder may give the predicates rows that are skipped.
+    of_skipped_rows: bool,
     policy: Option<RowSelectionPolicy>,
     max_predicate_cache_size: Option<usize>,
 }
@@ -367,7 +391,9 @@ impl Scan {
 
     fn push_decoder(&self) -> ParquetPushDecoder {
         let builder = ParquetPushDecoderBuilder::new_with_metadata(self.metadata());
-        apply_options!(self, builder).build().unwrap()
+        apply_options!(self, builder, self.of_skipped_rows)
+            .build()
+            .unwrap()
     }
 
     /// The batches of the scan from the sync reader.
@@ -376,7 +402,7 @@ impl Scan {
             self.data().clone(),
             self.metadata(),
         );
-        let reader = apply_options!(self, builder).build().unwrap();
+        let reader = apply_options!(self, builder, false).build().unwrap();
         let schema = reader.schema();
         (schema, reader.map(|batch| batch.unwrap()).collect())
     }
@@ -434,16 +460,21 @@ fn test_empty_selection_requests_nothing() {
 }
 
 /// A selection of `total` rows: runs of skipped and selected rows in turn.
-/// It shrinks to a selection with fewer and shorter runs.
+/// It shrinks to a selection with fewer and shorter runs. The skipped runs of
+/// some are of one row, as those of deleted rows are.
 fn selection_strategy(total: usize) -> impl Strategy<Value = RowSelection> {
     let runs = select(vec![3usize, 40, 400]).prop_flat_map(|max_run| vec(1..=max_run, 1..200));
-    (any::<bool>(), runs).prop_map(move |(mut skip, runs)| {
+    let single_skips = any::<bool>();
+    (any::<bool>(), single_skips, runs).prop_map(move |(mut skip, single_skips, runs)| {
         let mut selectors = vec![];
         let mut rows_left = total;
         // The last run takes the rows that are left.
         let last = std::iter::once(total);
         for run in runs.into_iter().chain(last) {
-            let run = run.min(rows_left);
+            let run = match skip && single_skips {
+                true => rows_left.min(1),
+                false => run.min(rows_left),
+            };
             if run == 0 {
                 break;
             }
@@ -453,6 +484,9 @@ fn selection_strategy(total: usize) -> impl Strategy<Value = RowSelection> {
             });
             rows_left -= run;
             skip = !skip;
+        }
+        if rows_left > 0 {
+            selectors.push(RowSelector::select(rows_left));
         }
         RowSelection::from(selectors)
     })
@@ -527,7 +561,7 @@ fn scan_strategy(heterogeneous: bool) -> impl Strategy<Value = Scan> {
                 // limit of 0, or an offset after the last row.
                 weighted(0.3, prop_oneof![9 => 1..=total, 1 => Just(0)]),
                 weighted(0.3, prop_oneof![9 => 0..total / 2, 1 => total..total + 300]),
-                vec(predicate_strategy(), 0..4),
+                (vec(predicate_strategy(), 0..4), any::<bool>()),
                 select(vec![
                     None,
                     Some(RowSelectionPolicy::Selectors),
@@ -545,7 +579,7 @@ fn scan_strategy(heterogeneous: bool) -> impl Strategy<Value = Scan> {
                 selection,
                 limit,
                 offset,
-                predicates,
+                (predicates, of_skipped_rows),
                 policy,
                 max_predicate_cache_size,
             )| Scan {
@@ -558,6 +592,7 @@ fn scan_strategy(heterogeneous: bool) -> impl Strategy<Value = Scan> {
                 limit,
                 offset,
                 predicates,
+                of_skipped_rows,
                 policy,
                 max_predicate_cache_size,
             },

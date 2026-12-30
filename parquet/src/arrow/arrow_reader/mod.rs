@@ -18,11 +18,12 @@
 //! Contains reader which reads parquet data into arrow [`RecordBatch`]
 
 use arrow_array::cast::AsArray;
-use arrow_array::{ArrayRef, BooleanArray, RecordBatch, RecordBatchReader};
+use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, RecordBatchReader};
 use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
 use arrow_schema::{ArrowError, DataType as ArrowType, FieldRef, Schema, SchemaRef};
+use arrow_select::filter::prep_null_mask_filter;
 pub use filter::{ArrowPredicate, ArrowPredicateFn, RowFilter};
-use selection::{BatchEnds, MaskCursor};
+use selection::{BatchEnds, MaskChunk, MaskCursor};
 pub use selection::{
     MaskRunIter, RowSelection, RowSelectionCursor, RowSelectionPolicy, RowSelector,
 };
@@ -1646,6 +1647,83 @@ fn record_batch(array: ArrayRef) -> Result<RecordBatch> {
     Ok(RecordBatch::from(struct_array))
 }
 
+/// Skips to the rows of `chunk` and buffers all of them, selected or not.
+fn read_mask_chunk(array_reader: &mut dyn ArrayReader, chunk: &MaskChunk) -> Result<()> {
+    if chunk.initial_skip > 0 {
+        let skipped = array_reader.skip_records(chunk.initial_skip)?;
+        if skipped != chunk.initial_skip {
+            return Err(general_err!(
+                "failed to skip rows, expected {}, got {}",
+                chunk.initial_skip,
+                skipped
+            ));
+        }
+    }
+
+    let read = array_reader.read_records(chunk.chunk_rows)?;
+    if read == 0 {
+        return Err(general_err!(
+            "reached end of column while expecting {} rows",
+            chunk.chunk_rows
+        ));
+    }
+    if read != chunk.chunk_rows {
+        return Err(general_err!(
+            "insufficient rows read from array reader - expected {}, got {}",
+            chunk.chunk_rows,
+            read
+        ));
+    }
+    Ok(())
+}
+
+/// Evaluates `predicate` on the rows that `mask_cursor` selects and on the ones between them, as
+/// it allows with [`ArrowPredicate::takes_skipped_rows`], so that no batch is filtered first.
+/// Returns which of all rows, up to the last selected one, are selected and match.
+fn evaluate_with_skipped_rows(
+    array_reader: &mut dyn ArrayReader,
+    mask_cursor: &mut MaskCursor,
+    batch_size: usize,
+    predicate: &mut dyn ArrowPredicate,
+) -> Result<BooleanBufferBuilder> {
+    let mut matches = BooleanBufferBuilder::new(0);
+    while !mask_cursor.is_empty() {
+        let mut ends = BatchEnds::new(batch_size, array_reader.batch_rows());
+        let Some(chunk) = mask_cursor.next_chunk(&mut ends, 0)? else {
+            break;
+        };
+        read_mask_chunk(array_reader, &chunk)?;
+        let batch = record_batch(array_reader.consume_batch()?)?;
+        let filter = evaluate_predicate(predicate, batch)?;
+        let selected = mask_cursor.mask_values_for(&chunk)?;
+        matches.append_n(chunk.initial_skip, false);
+        matches.append_buffer(&(filter.values() & selected.values()));
+    }
+    Ok(matches)
+}
+
+/// The rows of `batch` that match, without nulls.
+fn evaluate_predicate(
+    predicate: &mut dyn ArrowPredicate,
+    batch: RecordBatch,
+) -> Result<BooleanArray> {
+    let input_rows = batch.num_rows();
+    let filter = predicate.evaluate(batch)?;
+    // Since user supplied predicate, check error here to catch bugs quickly
+    if filter.len() != input_rows {
+        return Err(arrow_err!(
+            "ArrowPredicate predicate returned {} rows, expected {input_rows}",
+            filter.len()
+        ));
+    }
+    Ok(match filter.null_count() {
+        0 => filter,
+        // RowSelection::from_filters expects non-null filters. Convert
+        // NULL predicate results to false so they are not selected.
+        _ => prep_null_mask_filter(&filter),
+    })
+}
+
 /// Reads one logical Mask batch, potentially spanning multiple loaded ranges.
 ///
 /// Each [`MaskCursor`] chunk is safe to decode because it stays within loaded
@@ -1668,33 +1746,8 @@ fn read_mask_batch(
             break;
         };
 
-        if mask_chunk.initial_skip > 0 {
-            let skipped = array_reader.skip_records(mask_chunk.initial_skip)?;
-            if skipped != mask_chunk.initial_skip {
-                return Err(general_err!(
-                    "failed to skip rows, expected {}, got {}",
-                    mask_chunk.initial_skip,
-                    skipped
-                ));
-            }
-        }
-
+        read_mask_chunk(array_reader, &mask_chunk)?;
         let mask = mask_cursor.mask_values_for(&mask_chunk)?;
-        let read = array_reader.read_records(mask_chunk.chunk_rows)?;
-        if read == 0 {
-            return Err(general_err!(
-                "reached end of column while expecting {} rows",
-                mask_chunk.chunk_rows
-            ));
-        }
-        if read != mask_chunk.chunk_rows {
-            return Err(general_err!(
-                "insufficient rows read from array reader - expected {}, got {}",
-                mask_chunk.chunk_rows,
-                read
-            ));
-        }
-
         filter_mask.append(mask.values().clone());
         selected_rows += mask_chunk.selected_rows;
     }

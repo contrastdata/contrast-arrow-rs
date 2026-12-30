@@ -24,11 +24,11 @@ use crate::arrow::arrow_reader::selection::{
 };
 use crate::arrow::arrow_reader::{
     ArrowPredicate, ParquetRecordBatchReader, RowSelection, RowSelectionCursor, RowSelector,
+    evaluate_predicate, evaluate_with_skipped_rows,
 };
 use crate::errors::{ParquetError, Result};
 use arrow_array::{Array, BooleanArray};
 use arrow_buffer::BooleanBuffer;
-use arrow_select::filter::prep_null_mask_filter;
 use std::sync::Arc;
 
 /// Options for [`ReadPlanBuilder::with_predicate_options`].
@@ -191,6 +191,10 @@ impl ReadPlanBuilder {
             total_rows,
         } = options;
 
+        if limit.is_none() && predicate.takes_skipped_rows() && self.skips_few_rows() {
+            return self.with_predicate_of_skipped_rows(array_reader, predicate);
+        }
+
         // Target length for the concatenated filter output:
         // - Prior selection ⇒ the reader yields that many rows; `and_then`
         //   below requires the filter output to match.
@@ -207,22 +211,8 @@ impl ReadPlanBuilder {
         let mut processed_rows: usize = 0;
         let mut matched_rows: usize = 0;
         for maybe_batch in reader {
-            let maybe_batch = maybe_batch?;
-            let input_rows = maybe_batch.num_rows();
-            let filter = predicate.evaluate(maybe_batch)?;
-            // Since user supplied predicate, check error here to catch bugs quickly
-            if filter.len() != input_rows {
-                return Err(arrow_err!(
-                    "ArrowPredicate predicate returned {} rows, expected {input_rows}",
-                    filter.len()
-                ));
-            }
-            let filter = match filter.null_count() {
-                0 => filter,
-                // RowSelection::from_filters expects non-null filters. Convert
-                // NULL predicate results to false so they are not selected.
-                _ => prep_null_mask_filter(&filter),
-            };
+            let filter = evaluate_predicate(predicate, maybe_batch?)?;
+            let input_rows = filter.len();
 
             processed_rows += input_rows;
 
@@ -275,6 +265,40 @@ impl ReadPlanBuilder {
             Some(selection) => Some(selection.and_then(&raw)),
             None => Some(raw),
         };
+        Ok(self)
+    }
+
+    /// Whether a predicate is evaluated sooner on the skipped rows too than on a copy of the
+    /// others, which takes a mask to begin with.
+    fn skips_few_rows(&self) -> bool {
+        self.selection.as_ref().is_some_and(|selection| {
+            let selected = selection.selected_span();
+            selected.selected > 0 && selected.between <= selected.selected / 8
+        }) && self.resolve_selection_strategy() == RowSelectionStrategy::Mask
+    }
+
+    /// See [`evaluate_with_skipped_rows`].
+    fn with_predicate_of_skipped_rows(
+        mut self,
+        mut array_reader: Box<dyn ArrayReader>,
+        predicate: &mut dyn ArrowPredicate,
+    ) -> Result<Self> {
+        let (rows, selected) = match &self.selection {
+            Some(selection) => (selection.total_row_count(), selection.row_count()),
+            None => return Ok(self),
+        };
+        let mut plan = self.clone().build();
+        let RowSelectionCursor::Mask(cursor) = &mut plan.row_selection_cursor else {
+            return Err(general_err!("Internal Error: skipped rows without a mask"));
+        };
+        let mut matches =
+            evaluate_with_skipped_rows(array_reader.as_mut(), cursor, self.batch_size, predicate)?;
+        matches.append_n(rows - matches.len(), false);
+        let matches = matches.finish();
+        // If the predicate selected all rows, applying it is a no-op.
+        if matches.count_set_bits() < selected {
+            self.selection = Some(RowSelection::from_boolean_buffer(matches));
+        }
         Ok(self)
     }
 
