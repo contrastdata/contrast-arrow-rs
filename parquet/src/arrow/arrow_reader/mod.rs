@@ -21,6 +21,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, RecordBatchReader};
 use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
 use arrow_schema::{ArrowError, DataType as ArrowType, FieldRef, Schema, SchemaRef};
+use arrow_select::concat::concat_batches;
 use arrow_select::filter::prep_null_mask_filter;
 pub use filter::{ArrowPredicate, ArrowPredicateFn, RowFilter};
 use selection::{BatchEnds, MaskChunk, MaskCursor};
@@ -1689,7 +1690,7 @@ fn evaluate_with_skipped_rows(
     let mut matches = BooleanBufferBuilder::new(0);
     while !mask_cursor.is_empty() {
         let mut ends = BatchEnds::new(batch_size, array_reader.batch_rows());
-        let Some(chunk) = mask_cursor.next_chunk(&mut ends, 0)? else {
+        let Some(chunk) = mask_cursor.next_chunk(&mut ends, 0, usize::MAX)? else {
             break;
         };
         read_mask_chunk(array_reader, &chunk)?;
@@ -1730,46 +1731,92 @@ fn evaluate_predicate(
 /// pages. Gaps are crossed with [`ArrayReader::skip_records`], while decoded
 /// arrays and their mask fragments remain buffered. Once `batch_size` selected
 /// rows have accumulated, this consumes the underlying batch and filters it
-/// once with the combined mask.
+/// with the combined mask.
+///
+/// Where a mask selects few rows, it does so sooner, and joins the selected
+/// ones: the readers' buffers would grow to hold all rows between them, many
+/// times the size of a batch, and be copied each time that they do.
 fn read_mask_batch(
     array_reader: &mut dyn ArrayReader,
     mask_cursor: &mut MaskCursor,
     batch_size: usize,
 ) -> Result<Option<RecordBatch>> {
+    let max_rows = match has_encoded_values(array_reader.get_data_type()) {
+        // Joining them may have to make other dictionaries.
+        true => usize::MAX,
+        // A mask for most rows fills a batch before that.
+        false => batch_size.saturating_mul(2),
+    };
+    let is_worth_filtering = |buffered: usize, selected: usize| {
+        buffered >= max_rows
+            || (max_rows < usize::MAX && buffered >= batch_size / 2 && selected <= buffered / 2)
+    };
+    let mut batches = vec![];
     let mut selected_rows = 0;
-    let mut filter_mask = FilterMaskAccumulator::default();
     let mut ends = BatchEnds::new(batch_size, array_reader.batch_rows());
-    array_reader.expect_selection();
+    let mut is_full = false;
 
-    while selected_rows < batch_size && !mask_cursor.is_empty() {
-        let Some(mask_chunk) = mask_cursor.next_chunk(&mut ends, selected_rows)? else {
+    while !is_full && selected_rows < batch_size && !mask_cursor.is_empty() {
+        let mut filter_mask = FilterMaskAccumulator::default();
+        let (mut buffered, mut selected) = (0, 0);
+        array_reader.expect_selection();
+
+        while (buffered == 0 || !is_worth_filtering(buffered, selected))
+            && selected_rows + selected < batch_size
+            && !mask_cursor.is_empty()
+        {
+            let read = selected_rows + selected;
+            let Some(chunk) = mask_cursor.next_chunk(&mut ends, read, max_rows - buffered)? else {
+                is_full = true;
+                break;
+            };
+
+            read_mask_chunk(array_reader, &chunk)?;
+            let mask = mask_cursor.mask_values_for(&chunk)?;
+            filter_mask.append(mask.values().clone());
+            buffered += chunk.chunk_rows;
+            selected += chunk.selected_rows;
+        }
+
+        if selected == 0 {
             break;
-        };
+        }
 
-        read_mask_chunk(array_reader, &mask_chunk)?;
-        let mask = mask_cursor.mask_values_for(&mask_chunk)?;
-        filter_mask.append(mask.values().clone());
-        selected_rows += mask_chunk.selected_rows;
+        let filter_mask = filter_mask.finish().ok_or_else(|| {
+            general_err!("Internal Error: decoded Mask batch has no filter values")
+        })?;
+        let filter_mask = SelectedRows::new(BooleanArray::from(filter_mask));
+        let batch = record_batch(array_reader.consume_selected(&filter_mask)?)?;
+        if batch.num_rows() != selected {
+            return Err(general_err!(
+                "filtered rows mismatch selection - expected {}, got {}",
+                selected,
+                batch.num_rows()
+            ));
+        }
+        selected_rows += selected;
+        batches.push(batch);
     }
 
-    if selected_rows == 0 {
-        return Ok(None);
-    }
+    Ok(match batches.len() {
+        0 | 1 => batches.pop(),
+        _ => Some(concat_batches(&batches[0].schema(), &batches)?),
+    })
+}
 
-    let filter_mask = filter_mask
-        .finish()
-        .ok_or_else(|| general_err!("Internal Error: decoded Mask batch has no filter values"))?;
-    let selected = SelectedRows::new(BooleanArray::from(filter_mask));
-    let filtered_batch = record_batch(array_reader.consume_selected(&selected)?)?;
-    if filtered_batch.num_rows() != selected_rows {
-        return Err(general_err!(
-            "filtered rows mismatch selection - expected {}, got {}",
-            selected_rows,
-            filtered_batch.num_rows()
-        ));
+/// Whether arrays of `data_type` hold keys or runs of other values.
+fn has_encoded_values(data_type: &ArrowType) -> bool {
+    match data_type {
+        ArrowType::Dictionary(_, _) | ArrowType::RunEndEncoded(_, _) => true,
+        ArrowType::Struct(fields) => (fields.iter()).any(|f| has_encoded_values(f.data_type())),
+        ArrowType::List(field)
+        | ArrowType::LargeList(field)
+        | ArrowType::ListView(field)
+        | ArrowType::LargeListView(field)
+        | ArrowType::FixedSizeList(field, _)
+        | ArrowType::Map(field, _) => has_encoded_values(field.data_type()),
+        _ => false,
     }
-
-    Ok(Some(filtered_batch))
 }
 
 impl Debug for ParquetRecordBatchReader {

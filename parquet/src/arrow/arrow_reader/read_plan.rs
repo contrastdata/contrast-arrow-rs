@@ -451,6 +451,7 @@ mod tests {
         let chunk = cursor.next_chunk(
             &mut crate::arrow::arrow_reader::selection::BatchEnds::new(batch_size, None),
             0,
+            usize::MAX,
         )?;
         Ok(chunk.expect("rows fit in an empty batch"))
     }

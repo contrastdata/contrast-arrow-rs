@@ -406,11 +406,12 @@ impl MaskCursor {
     /// this method for a non-empty mask that has another selected row.
     ///
     /// Reads behind `read` rows of the batch that `ends` ends. `None` if that is before the next
-    /// selected row.
+    /// selected row. The chunk has at most `max_rows` rows, which must not be 0, selected or not.
     pub(crate) fn next_chunk(
         &mut self,
         ends: &mut BatchEnds,
         read: usize,
+        max_rows: usize,
     ) -> Result<Option<MaskChunk>, ParquetError> {
         debug_assert!(!self.is_empty());
 
@@ -440,11 +441,14 @@ impl MaskCursor {
             end = end.min(loaded_end);
         }
 
-        Ok(Some(self.scan_chunk(
-            mask_start,
-            end.min(self.mask.len()),
-            rows,
-        )))
+        Ok(Some(
+            self.scan_chunk(
+                mask_start,
+                end.min(self.mask.len())
+                    .min(mask_start.saturating_add(max_rows)),
+                rows,
+            ),
+        ))
     }
 
     /// Materialise the boolean values for a mask-backed chunk
@@ -513,7 +517,7 @@ mod tests {
 
     /// The next chunk of a batch of its own, of up to `batch_size` rows.
     fn next_chunk(cursor: &mut MaskCursor, batch_size: usize) -> Result<MaskChunk, ParquetError> {
-        let chunk = cursor.next_chunk(&mut BatchEnds::new(batch_size, None), 0)?;
+        let chunk = cursor.next_chunk(&mut BatchEnds::new(batch_size, None), 0, usize::MAX)?;
         Ok(chunk.expect("rows fit in an empty batch"))
     }
 
@@ -757,6 +761,7 @@ mod tests {
         strategy: RowSelectionStrategy,
         batch_size: usize,
         decoded: Option<usize>,
+        max_rows: usize,
     ) -> Vec<Vec<usize>> {
         let mut cursor = strategy.build_cursor(selection.clone().trim(), None);
         let mut batches = vec![];
@@ -766,8 +771,9 @@ mod tests {
             match &mut cursor {
                 RowSelectionCursor::Mask(cursor) => {
                     while batch.len() < batch_size && !cursor.is_empty() {
-                        let chunk = cursor.next_chunk(&mut ends, batch.len()).unwrap();
+                        let chunk = cursor.next_chunk(&mut ends, batch.len(), max_rows).unwrap();
                         let Some(chunk) = chunk else { break };
+                        assert!(chunk.chunk_rows <= max_rows);
                         let selected = cursor.mask_values_for(&chunk).unwrap();
                         let rows = selected.values().set_indices();
                         batch.extend(rows.map(|row| chunk.mask_start + row));
@@ -806,9 +812,15 @@ mod tests {
             let selection = RowSelection::from_boolean_buffer(mask);
             for decoded in [None, Some(32), Some(20), Some(80)] {
                 let [masked, selectors] =
-                    [RowSelectionStrategy::Mask, RowSelectionStrategy::Selectors]
-                        .map(|strategy| batches(&selection, strategy, batch_size, decoded));
+                    [RowSelectionStrategy::Mask, RowSelectionStrategy::Selectors].map(|strategy| {
+                        batches(&selection, strategy, batch_size, decoded, usize::MAX)
+                    });
                 assert_eq!(masked, selectors);
+                for max_rows in [1, 7, 64] {
+                    let mask = RowSelectionStrategy::Mask;
+                    let short = batches(&selection, mask, batch_size, decoded, max_rows);
+                    assert_eq!(masked, short);
+                }
                 assert_eq!(masked.concat(), selected);
                 let Some(decoded) = decoded.filter(|&decoded| decoded <= batch_size) else {
                     let full = masked.iter().rev().skip(1);
