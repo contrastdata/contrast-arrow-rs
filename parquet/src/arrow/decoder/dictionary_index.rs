@@ -83,6 +83,34 @@ impl DictIndexDecoder {
         self.read_impl(len, true, f)
     }
 
+    /// Whether every index fits 16 bits, by the width that the page stores them in.
+    pub(crate) fn fits_u16(&self) -> bool {
+        self.decoder.bit_width() <= u16::BITS as u8
+    }
+
+    /// Appends up to `len` indices, which must [fit 16 bits](Self::fits_u16), to `output`,
+    /// unpacking them there. Returns the number of indices read.
+    pub(crate) fn read_u16(&mut self, output: &mut Vec<u16>, len: usize) -> Result<usize> {
+        let len = len.min(self.max_remaining_values);
+        let start = output.len();
+        output.reserve(len);
+
+        // Indices that another kind of read left in the buffer.
+        let buffered = len.min(self.index_buf_len - self.index_offset);
+        let indices = &self.index_buf[self.index_offset..self.index_offset + buffered];
+        output.extend(indices.iter().map(|&index| index as u16));
+        self.index_offset += buffered;
+
+        if buffered < len {
+            output.resize(start + len, 0);
+            let read = self.decoder.get_batch(&mut output[start + buffered..])?;
+            output.truncate(start + buffered + read);
+        }
+        let read = output.len() - start;
+        self.max_remaining_values -= read;
+        Ok(read)
+    }
+
     #[inline(always)]
     fn read_impl(
         &mut self,
@@ -162,6 +190,57 @@ impl DictIndexDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_of_16_bits_mix_with_other_reads_and_skips() {
+        use crate::encodings::rle::RleEncoder;
+
+        // Runs of one key, of 1 to 90, between keys that differ.
+        let keys: Vec<u16> = (0..20_000u32)
+            .map(|i| {
+                if i % 300 < i / 200 {
+                    7
+                } else {
+                    (i * 7919 % 600) as u16
+                }
+            })
+            .collect();
+        let mut encoder = RleEncoder::new(10, 1 << 16);
+        keys.iter().for_each(|&key| encoder.put(u64::from(key)));
+        let mut data = vec![10];
+        data.extend_from_slice(&encoder.consume());
+        let data = Bytes::from(data);
+        for step in [1, 7, 100, 1500, 30_000] {
+            let mut decoder =
+                DictIndexDecoder::new(data.clone(), keys.len(), Some(keys.len())).unwrap();
+            assert!(decoder.fits_u16());
+            let (mut at, mut read) = (0, vec![]);
+            for turn in 0.. {
+                let from = read.len();
+                let n = match turn % 4 {
+                    0 | 2 => decoder.read_u16(&mut read, step).unwrap(),
+                    // Fills the buffer of 32-bit indices and leaves some in it.
+                    1 => decoder
+                        .read(step, |keys| {
+                            read.extend(keys.iter().map(|&key| key as u16));
+                            Ok(())
+                        })
+                        .unwrap(),
+                    _ => decoder.skip(step / 3 + 1).unwrap(),
+                };
+                assert_eq!(read[from..], keys[at..at + read.len() - from]);
+                at += n;
+                if n == 0 {
+                    break;
+                }
+            }
+            assert_eq!(at, keys.len());
+        }
+
+        // An index of more bits than 16 is not read so, whatever its value.
+        let wide = DictIndexDecoder::new(Bytes::from_static(&[17, 2, 1, 0, 0]), 1, Some(1));
+        assert!(!wide.unwrap().fits_u16());
+    }
 
     #[test]
     fn read_runs_preserves_buffered_indices_and_page_limit() {
