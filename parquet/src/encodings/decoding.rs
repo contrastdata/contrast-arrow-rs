@@ -21,7 +21,7 @@ use bytes::Bytes;
 use num_traits::{FromPrimitive, WrappingAdd, WrappingMul};
 use std::{cmp, marker::PhantomData, mem};
 
-use super::rle::{MAX_RLE_DICTIONARY_BIT_WIDTH, RleDecoder};
+use super::rle::{MAX_RLE_DICTIONARY_BIT_WIDTH, RleDecoder, Slot, append_decoded};
 
 use crate::basic::*;
 use crate::data_type::private::ParquetValueType;
@@ -187,6 +187,19 @@ pub trait Decoder<T: DataType>: Send {
     /// `buffer.len()`.
     fn get(&mut self, buffer: &mut [T::T]) -> Result<usize>;
 
+    /// Consumes up to `num_values` values from this decoder and appends them to `out`.
+    ///
+    /// Returns the actual number of values decoded, as [`Decoder::get`] does. Decoders that
+    /// can write to memory without values implement this, as filling the buffer with zeros
+    /// first is a tenth of the cost of decoding integers.
+    fn append(&mut self, out: &mut Vec<T::T>, num_values: usize) -> Result<usize> {
+        let start = out.len();
+        out.resize(start + num_values, T::T::default());
+        let read = self.get(&mut out[start..]);
+        out.truncate(start + *read.as_ref().unwrap_or(&0));
+        read
+    }
+
     /// Consume values from this decoder and write the results to `buffer`, leaving
     /// "spaces" for null values.
     ///
@@ -329,6 +342,11 @@ impl<T: DataType> Decoder<T> for PlainDecoder<T> {
     }
 
     #[inline]
+    fn append(&mut self, out: &mut Vec<T::T>, num_values: usize) -> Result<usize> {
+        T::T::append(out, &mut self.inner, num_values)
+    }
+
+    #[inline]
     fn skip(&mut self, num_values: usize) -> Result<usize> {
         T::T::skip(&mut self.inner, num_values)
     }
@@ -410,6 +428,20 @@ impl<T: DataType> Decoder<T> for DictDecoder<T> {
         let rle = self.rle_decoder.as_mut().unwrap();
         let num_values = cmp::min(buffer.len(), self.num_values);
         rle.get_batch_with_dict(&self.dictionary[..], buffer, num_values)
+    }
+
+    fn append(&mut self, out: &mut Vec<T::T>, num_values: usize) -> Result<usize> {
+        assert!(self.rle_decoder.is_some());
+        assert!(self.has_dictionary, "Must call set_dict() first!");
+
+        let rle = self.rle_decoder.as_mut().unwrap();
+        let num_values = cmp::min(num_values, self.num_values);
+        // SAFETY: `lookup_batch` returns the number of values it wrote
+        unsafe {
+            append_decoded(out, num_values, |out| {
+                rle.lookup_batch(&self.dictionary, out, num_values)
+            })
+        }
     }
 
     /// Number of values left in this decoder stream
@@ -525,6 +557,32 @@ const MAX_SKIP_BUFFER_VALUES: usize = 64;
 /// left in the bit reader still start on a byte.
 const MAX_DECODED_AHEAD: usize = 1024;
 
+/// Writes the running sum of `last_value` and `delta` of each of `deltas` to `values`, and
+/// returns the last.
+#[inline(always)]
+fn add_deltas<T: WrappingAdd + Copy, S: Slot<T>>(
+    values: &mut [S],
+    deltas: &[T],
+    mut last_value: T,
+    delta: impl Fn(T) -> T,
+) -> T {
+    let mut add = |value: &mut S, remainder: &T| {
+        last_value = delta(*remainder).wrapping_add(&last_value);
+        value.store(last_value);
+    };
+    // In blocks of fixed size, whose loop is unrolled.
+    let (blocks, rest) = values.as_chunks_mut::<32>();
+    let (delta_blocks, delta_rest) = deltas.as_chunks::<32>();
+    for (block, deltas) in blocks.iter_mut().zip(delta_blocks) {
+        block.iter_mut().zip(deltas).for_each(|(v, d)| add(v, d));
+    }
+    rest.iter_mut().zip(delta_rest).for_each(|(v, d)| add(v, d));
+    last_value
+}
+
+/// The deltas a [`DeltaBitPackDecoder`] unpacks at a time.
+const UNPACKED_VALUES: usize = 64;
+
 /// Delta binary packed decoder.
 /// Supports INT32 and INT64 types.
 /// See [`DeltaBitPackEncoder`](crate::encoding::DeltaBitPackEncoder) for more
@@ -566,6 +624,10 @@ pub struct DeltaBitPackDecoder<T: DataType> {
     decoded: Vec<T::T>,
     /// The first value of `decoded` not yet returned or skipped
     decoded_offset: usize,
+
+    /// Where the deltas of a miniblock are unpacked before they are added up, which no
+    /// reader sees
+    unpacked: [T::T; UNPACKED_VALUES],
 }
 
 impl<T: DataType> Default for DeltaBitPackDecoder<T>
@@ -599,6 +661,7 @@ where
             last_value: Default::default(),
             decoded: vec![],
             decoded_offset: 0,
+            unpacked: [T::T::default(); UNPACKED_VALUES],
         }
     }
 
@@ -709,7 +772,7 @@ where
     }
 
     /// Decodes the next `values.len()` values of the current miniblock.
-    fn decode_mini_block(&mut self, values: &mut [T::T]) -> Result<()> {
+    fn decode_mini_block<S: Slot<T::T>>(&mut self, values: &mut [S]) -> Result<()> {
         let bit_width = self.mini_block_bit_width()?;
         let count = values.len();
         // Optimization: if the bit_width for the miniblock is 0, then we can employ
@@ -723,44 +786,43 @@ where
         let min_delta = self.min_delta.as_i64()?;
         if bit_width == 0 {
             if min_delta == 0 {
-                values.fill(self.last_value);
+                for v in values.iter_mut() {
+                    v.store(self.last_value);
+                }
             } else {
                 // the c++ version multiplies min_delta by the iter index, but doing
                 // wrapping_mul through T::T was a bit slower. this is still
                 // faster than before.
-                let mut delta = self.min_delta;
+                let mut delta = T::T::default();
                 for v in values.iter_mut() {
-                    *v = self.last_value.wrapping_add(&delta);
                     delta = delta.wrapping_add(&self.min_delta);
+                    v.store(self.last_value.wrapping_add(&delta));
                 }
-                if let Some(&last) = values.last() {
-                    self.last_value = last;
-                }
+                self.last_value = self.last_value.wrapping_add(&delta);
             }
         } else {
-            let read = self.bit_reader.get_batch(values, bit_width);
-            if read != count {
-                return Err(general_err!(
-                    "Expected to read {} values from miniblock got {}",
-                    count,
-                    read
-                ));
-            }
-            // It is OK for deltas to contain "overflowed" values after encoding,
-            // e.g. i64::MAX - i64::MIN, so we use `wrapping_add` to "overflow" again and
-            // restore original value.
-            if min_delta == 0 {
-                for v in values.iter_mut() {
-                    *v = v.wrapping_add(&self.last_value);
-                    self.last_value = *v;
+            for values in values.chunks_mut(UNPACKED_VALUES) {
+                let deltas = &mut self.unpacked[..values.len()];
+                let read = self.bit_reader.get_batch(deltas, bit_width);
+                if read != deltas.len() {
+                    return Err(general_err!(
+                        "Expected to read {} values from miniblock got {}",
+                        deltas.len(),
+                        read
+                    ));
                 }
-            } else {
-                for v in values.iter_mut() {
-                    *v = v
-                        .wrapping_add(&self.min_delta)
-                        .wrapping_add(&self.last_value);
-                    self.last_value = *v;
-                }
+                // It is OK for deltas to contain "overflowed" values after encoding,
+                // e.g. i64::MAX - i64::MIN, so we use `wrapping_add` to "overflow" again and
+                // restore original value.
+                let last_value = self.last_value;
+                self.last_value = if min_delta == 0 {
+                    add_deltas(values, deltas, last_value, |delta| delta)
+                } else {
+                    let min_delta = self.min_delta;
+                    add_deltas(values, deltas, last_value, |delta| {
+                        delta.wrapping_add(&min_delta)
+                    })
+                };
             }
         }
         self.mini_block_remaining -= count;
@@ -804,6 +866,52 @@ where
         self.last_value = self.last_value.wrapping_add(&total_delta);
         self.mini_block_remaining -= count;
         Ok(())
+    }
+
+    /// Decodes values to the start of `buffer` until it is full or none are left, and
+    /// returns their number.
+    fn read<S: Slot<T::T>>(&mut self, buffer: &mut [S]) -> Result<usize> {
+        assert!(self.initialized, "Bit reader is not initialized");
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+
+        let mut read = 0;
+        let to_read = buffer.len().min(self.values_left);
+
+        if let Some(value) = self.first_value.take() {
+            self.last_value = value;
+            buffer[0].store(value);
+            read += 1;
+            self.values_left -= 1;
+        }
+
+        while read != to_read {
+            let ahead = self.decoded_ahead();
+            if ahead > 0 {
+                let count = ahead.min(to_read - read);
+                let from = self.decoded_offset;
+                let decoded = &self.decoded[from..from + count];
+                for (v, decoded) in buffer[read..read + count].iter_mut().zip(decoded) {
+                    v.store(*decoded);
+                }
+                self.decoded_offset += count;
+                read += count;
+                self.values_left -= count;
+                continue;
+            }
+            let count = self.mini_block_values()?;
+            if count <= to_read - read {
+                // The read takes the rest of the miniblock: decode it in place.
+                self.decode_mini_block(&mut buffer[read..read + count])?;
+                read += count;
+                self.values_left -= count;
+            } else {
+                self.decode_ahead(count)?;
+            }
+        }
+
+        Ok(to_read)
     }
 
     /// Decodes up to [`MAX_DECODED_AHEAD`] of the `count` values of the current
@@ -898,44 +1006,14 @@ where
     }
 
     fn get(&mut self, buffer: &mut [T::T]) -> Result<usize> {
-        assert!(self.initialized, "Bit reader is not initialized");
-        if buffer.is_empty() {
-            return Ok(0);
-        }
+        self.read(buffer)
+    }
 
-        let mut read = 0;
-        let to_read = buffer.len().min(self.values_left);
-
-        if let Some(value) = self.first_value.take() {
-            self.last_value = value;
-            buffer[0] = value;
-            read += 1;
-            self.values_left -= 1;
-        }
-
-        while read != to_read {
-            let ahead = self.decoded_ahead();
-            if ahead > 0 {
-                let count = ahead.min(to_read - read);
-                let from = self.decoded_offset;
-                buffer[read..read + count].copy_from_slice(&self.decoded[from..from + count]);
-                self.decoded_offset += count;
-                read += count;
-                self.values_left -= count;
-                continue;
-            }
-            let count = self.mini_block_values()?;
-            if count <= to_read - read {
-                // The read takes the rest of the miniblock: decode it in place.
-                self.decode_mini_block(&mut buffer[read..read + count])?;
-                read += count;
-                self.values_left -= count;
-            } else {
-                self.decode_ahead(count)?;
-            }
-        }
-
-        Ok(to_read)
+    fn append(&mut self, out: &mut Vec<T::T>, num_values: usize) -> Result<usize> {
+        // No more memory than for the values that are left.
+        let num_values = num_values.min(self.values_left);
+        // SAFETY: `read` returns the number of values it wrote
+        unsafe { append_decoded(out, num_values, |out| self.read(out)) }
     }
 
     fn values_left(&self) -> usize {
@@ -1259,6 +1337,7 @@ impl<T: DataType> Decoder<T> for DeltaByteArrayDecoder<T> {
 #[cfg(test)]
 mod tests {
     use super::{super::encoding::*, *};
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
 
     use std::f32::consts::PI as PI_f32;
     use std::f64::consts::PI as PI_f64;
@@ -1391,6 +1470,107 @@ mod tests {
             Encoding::BIT_PACKED,
             Some(nyi_err!("Encoding BIT_PACKED is not supported")),
         );
+    }
+
+    /// `append` adds what `get` returns after the values of the buffer, whatever the sizes
+    /// of the reads, with and without skips between them, and past the last value.
+    #[test]
+    fn append_matches_get() {
+        fn check<T: DataType>(values: &[T::T], encoding: Encoding)
+        where
+            T::T: Copy,
+        {
+            let descr = create_test_col_desc_ptr(-1, T::get_physical_type());
+            let decoder = || -> Box<dyn Decoder<T>> {
+                if encoding == Encoding::RLE_DICTIONARY {
+                    let mut encoder = DictEncoder::<T>::new(descr.clone());
+                    encoder.put(values).unwrap();
+                    let mut dictionary = PlainDecoder::<T>::new(-1);
+                    let entries = encoder.num_entries();
+                    let page = encoder.write_dict().unwrap();
+                    dictionary.set_data(page, entries).unwrap();
+                    let mut decoder = DictDecoder::<T>::new();
+                    decoder.set_dict(Box::new(dictionary)).unwrap();
+                    let page = encoder.write_indices().unwrap();
+                    decoder.set_data(page, values.len()).unwrap();
+                    return Box::new(decoder);
+                }
+                let mut encoder = get_encoder::<T>(encoding, &descr).unwrap();
+                encoder.put(values).unwrap();
+                let page = encoder.flush_buffer().unwrap();
+                let mut decoder = get_decoder::<T>(descr.clone(), encoding).unwrap();
+                decoder.set_data(page, values.len()).unwrap();
+                decoder
+            };
+            let mut rng = StdRng::seed_from_u64(5);
+            for sizes in [1..=1, 1..=70, 1..=3000, 8192..=8192] {
+                for skips in [false, true] {
+                    let mut decoder = decoder();
+                    let mut out = vec![values[0]; 3];
+                    let mut at = 0;
+                    while at < values.len() {
+                        if skips {
+                            let count = rng.random_range(0..100).min(values.len() - at);
+                            assert_eq!(decoder.skip(count).unwrap(), count);
+                            at += count;
+                        }
+                        let size = rng.random_range(sizes.clone());
+                        let expected = &values[at..(at + size).min(values.len())];
+                        let start = out.len();
+                        // Dictionary indices do not count down the values that are left.
+                        let size = match encoding {
+                            Encoding::RLE_DICTIONARY => expected.len(),
+                            _ => size,
+                        };
+                        assert_eq!(decoder.append(&mut out, size).unwrap(), expected.len());
+                        assert_eq!(&out[start..], expected, "{encoding} at {at}");
+                        at += expected.len();
+                    }
+                    assert_eq!(&out[..3], &[values[0]; 3]);
+                }
+            }
+        }
+        let mut rng = StdRng::seed_from_u64(9);
+        // Runs, small steps, constant steps and any value.
+        let mut ints: Vec<i64> = vec![];
+        while ints.len() < if cfg!(miri) { 300 } else { 20_000 } {
+            let len = rng.random_range(1..300);
+            let first = rng.random_range(-1000..1000);
+            match rng.random_range(0..4) {
+                0 => ints.extend(std::iter::repeat_n(first, len)),
+                1 => ints.extend((0..len).map(|_| first + rng.random_range(0..7))),
+                2 => ints.extend((0..len as i64).map(|i| first + 3 * i)),
+                _ => ints.extend((0..len).map(|_| rng.random::<i64>())),
+            }
+        }
+        let int32s: Vec<i32> = ints.iter().map(|v| *v as i32).collect();
+        let floats: Vec<f32> = int32s.iter().map(|v| *v as f32).collect();
+        let doubles: Vec<f64> = ints.iter().map(|v| *v as f64).collect();
+        for encoding in [
+            Encoding::PLAIN,
+            Encoding::RLE_DICTIONARY,
+            Encoding::DELTA_BINARY_PACKED,
+            Encoding::BYTE_STREAM_SPLIT,
+        ] {
+            check::<Int64Type>(&ints, encoding);
+            check::<Int32Type>(&int32s, encoding);
+            if encoding != Encoding::DELTA_BINARY_PACKED {
+                check::<FloatType>(&floats, encoding);
+                check::<DoubleType>(&doubles, encoding);
+            }
+        }
+    }
+
+    /// A page cut short is an error that leaves the buffer as it was.
+    #[test]
+    fn append_leaves_the_buffer_on_an_error() {
+        let mut decoder = PlainDecoder::<Int64Type>::new(-1);
+        decoder.set_data(Bytes::from(vec![0; 20]), 3).unwrap();
+        let mut out = vec![7];
+        assert!(decoder.append(&mut out, 3).is_err());
+        assert_eq!(out, [7]);
+        assert_eq!(decoder.append(&mut out, 2).unwrap(), 2);
+        assert_eq!(out, [7, 0, 0]);
     }
 
     #[test]

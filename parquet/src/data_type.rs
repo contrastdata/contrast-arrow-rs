@@ -740,6 +740,19 @@ pub(crate) mod private {
         /// Decode the value from a given buffer for a higher level decoder
         fn decode(buffer: &mut [Self], decoder: &mut PlainDecoderDetails) -> Result<usize>;
 
+        /// Appends up to `num_values` values to `out` and returns their number
+        fn append(
+            out: &mut Vec<Self>,
+            decoder: &mut PlainDecoderDetails,
+            num_values: usize,
+        ) -> Result<usize> {
+            let start = out.len();
+            out.resize(start + num_values, Self::default());
+            let read = Self::decode(&mut out[start..], decoder);
+            out.truncate(start + *read.as_ref().unwrap_or(&0));
+            read
+        }
+
         fn skip(decoder: &mut PlainDecoderDetails, num_values: usize) -> Result<usize>;
 
         /// Return the encoded size for a type
@@ -890,6 +903,32 @@ pub(crate) mod private {
                         ).as_ref());
                     };
                     decoder.start += bytes_to_decode;
+                    decoder.num_values -= num_values;
+
+                    Ok(num_values)
+                }
+
+                #[inline]
+                fn append(
+                    out: &mut Vec<Self>,
+                    decoder: &mut PlainDecoderDetails,
+                    num_values: usize,
+                ) -> Result<usize> {
+                    let data = decoder.data.as_ref().expect("set_data should have been called");
+                    let num_values = num_values.min(decoder.num_values);
+                    let end = decoder.start + std::mem::size_of::<Self>() * num_values;
+                    let bytes = data
+                        .get(decoder.start..end)
+                        .ok_or_else(|| eof_err!("Not enough bytes to decode"))?;
+                    out.reserve(num_values);
+                    // SAFETY: the capacity for `bytes` was reserved, and Self is one of i32,
+                    // i64, f32 and f64, of which any bytes are a value.
+                    unsafe {
+                        let spare = out.as_mut_ptr().add(out.len()).cast::<u8>();
+                        spare.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+                        out.set_len(out.len() + num_values);
+                    }
+                    decoder.start = end;
                     decoder.num_values -= num_values;
 
                     Ok(num_values)
