@@ -829,19 +829,25 @@ const INDEX_BLOCK: usize = 32;
 
 /// Where a decoder writes a value: over another one, or to memory that holds none yet, so
 /// that a buffer does not have to be filled with zeros only to be overwritten.
-pub(crate) trait Slot<T> {
+///
+/// # Safety
+///
+/// An implementor has the layout of `T`, and is valid with the bytes of any `T`.
+pub(crate) unsafe trait Slot<T> {
     /// Writes `value`.
     fn store(&mut self, value: T);
 }
 
-impl<T> Slot<T> for T {
+// SAFETY: it is a `T`.
+unsafe impl<T> Slot<T> for T {
     #[inline(always)]
     fn store(&mut self, value: T) {
         *self = value;
     }
 }
 
-impl<T> Slot<T> for MaybeUninit<T> {
+// SAFETY: `MaybeUninit<T>` has the layout of `T`, and holds any bytes.
+unsafe impl<T> Slot<T> for MaybeUninit<T> {
     #[inline(always)]
     fn store(&mut self, value: T) {
         self.write(value);
