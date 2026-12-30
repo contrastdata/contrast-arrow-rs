@@ -27,7 +27,7 @@ use crate::arrow::arrow_reader::{
     evaluate_predicate, evaluate_with_skipped_rows,
 };
 use crate::errors::{ParquetError, Result};
-use arrow_array::{Array, BooleanArray};
+use arrow_array::BooleanArray;
 use arrow_buffer::BooleanBuffer;
 use std::sync::Arc;
 
