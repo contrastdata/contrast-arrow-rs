@@ -34,7 +34,10 @@
 //! repeated-value := value that is repeated, using a fixed-width of
 //! round-up-to-next-byte(bit-width)
 
-use std::{cmp, mem::size_of};
+use std::{
+    cmp,
+    mem::{MaybeUninit, size_of},
+};
 
 use bytes::Bytes;
 
@@ -661,6 +664,17 @@ impl RleDecoder {
     where
         T: Default + Clone,
     {
+        self.lookup_batch(dict, buffer, max_values)
+    }
+
+    /// [`Self::get_batch_with_dict`] into values, or into memory that holds none yet. The
+    /// first of `buffer`, as many as this returns, then hold values.
+    pub(crate) fn lookup_batch<T: Clone, S: Slot<T>>(
+        &mut self,
+        dict: &[T],
+        buffer: &mut [S],
+        max_values: usize,
+    ) -> Result<usize> {
         debug_assert!(buffer.len() >= max_values);
 
         let mut values_read = 0;
@@ -746,7 +760,7 @@ impl RleDecoder {
                             }
                             for (b, i) in out_chunk.iter_mut().zip(idx_chunk.iter()) {
                                 // SAFETY: all indices checked above to be in bounds
-                                b.clone_from(unsafe { dict.get_unchecked(*i as usize) });
+                                b.store(unsafe { dict.get_unchecked(*i as usize) }.clone());
                             }
                         }
                         for (b, i) in out_chunks_remainder.iter_mut().zip(idx_chunks_remainder) {
@@ -755,7 +769,7 @@ impl RleDecoder {
                                 return Err(index_out_of_bounds(*i as u32, dict_len));
                             }
                             // SAFETY: bounds checked above
-                            b.clone_from(unsafe { dict.get_unchecked(dict_idx) });
+                            b.store(unsafe { dict.get_unchecked(dict_idx) }.clone());
                         }
                     }
                     self.bit_packed_left -= num_values as u32;
@@ -813,36 +827,85 @@ impl RleDecoder {
 /// The dictionary indices the bit unpackers decode together.
 const INDEX_BLOCK: usize = 32;
 
+/// Where a decoder writes a value: over another one, or to memory that holds none yet, so
+/// that a buffer does not have to be filled with zeros only to be overwritten.
+pub(crate) trait Slot<T> {
+    /// Writes `value`.
+    fn store(&mut self, value: T);
+}
+
+impl<T> Slot<T> for T {
+    #[inline(always)]
+    fn store(&mut self, value: T) {
+        *self = value;
+    }
+}
+
+impl<T> Slot<T> for MaybeUninit<T> {
+    #[inline(always)]
+    fn store(&mut self, value: T) {
+        self.write(value);
+    }
+}
+
+/// Appends up to `num_values` values to `out`: those that `decode` writes to the start of the
+/// memory it is passed, whose number it returns.
+///
+/// # Safety
+///
+/// `decode` must have written as many values as it returns.
+pub(crate) unsafe fn append_decoded<T>(
+    out: &mut Vec<T>,
+    num_values: usize,
+    decode: impl FnOnce(&mut [MaybeUninit<T>]) -> Result<usize>,
+) -> Result<usize> {
+    out.reserve(num_values);
+    let start = out.len();
+    let read = decode(&mut out.spare_capacity_mut()[..num_values])?;
+    assert!(read <= num_values);
+    // SAFETY: the capacity was reserved, and the caller promises that these are written
+    unsafe { out.set_len(start + read) };
+    Ok(read)
+}
+
 /// Writes a run of `len` copies of `value` to the start of `out`.
 ///
 /// Runs are written in whole blocks where `out` has room, over values past the run that are
 /// yet to be decoded: most runs are shorter than a block, and one block of fixed size costs
 /// less than a loop whose length changes, and is mispredicted, from run to run.
 #[inline(always)]
-fn fill_run<T: Clone>(out: &mut [T], len: usize, value: T) {
+fn fill_run<T: Clone, S: Slot<T>>(out: &mut [S], len: usize, value: T) {
     const BLOCK: usize = 32;
     let blocks = len.next_multiple_of(BLOCK);
     // Extra copies are only free for plain values, e.g. not for reference-counted ones.
     if std::mem::needs_drop::<T>() || blocks > out.len() {
-        out[..len].fill(value);
+        for slot in &mut out[..len] {
+            slot.store(value.clone());
+        }
         return;
     }
     let (blocks, _) = out[..blocks].as_chunks_mut::<BLOCK>();
     for block in blocks {
-        *block = std::array::from_fn(|_| value.clone());
+        for slot in block {
+            slot.store(value.clone());
+        }
     }
 }
 
 /// Writes the dictionary values of 8 indices.
 #[inline(always)]
-fn lookup_group<T: Clone>(dict: &[T], indices: [u32; 8], out: &mut [T; 8]) -> Result<()> {
+fn lookup_group<T: Clone, S: Slot<T>>(
+    dict: &[T],
+    indices: [u32; 8],
+    out: &mut [S; 8],
+) -> Result<()> {
     let max_index = indices.iter().fold(0, |max, &index| max.max(index));
     if max_index as usize >= dict.len() {
         return Err(index_out_of_bounds(max_index, dict.len()));
     }
     for (out, index) in out.iter_mut().zip(indices) {
         // SAFETY: no index is past `max_index`, which was checked above
-        out.clone_from(unsafe { dict.get_unchecked(index as usize) });
+        out.store(unsafe { dict.get_unchecked(index as usize) }.clone());
     }
     Ok(())
 }
