@@ -68,7 +68,21 @@ fn validate_benchmark(c: &mut Criterion) {
         c.bench_function(&format!("validate_utf8_array_data {name} 8"), |b| {
             b.iter(|| validate_utf8_array(&str_arr))
         });
+        // Views of strings that follow each other in one buffer, or of one string of a large one
+        let str_arr = StringArray::from(vec![string; 20000]);
+        let views = StringViewArray::from(&str_arr);
+        for (kind, views) in [("all", views.slice(0, 20000)), ("one", views.slice(0, 1))] {
+            let data = views.to_data();
+            c.bench_function(
+                &format!("validate_utf8_view_array_data {name} {kind}"),
+                |b| b.iter(|| validate_utf8_array(&data)),
+            );
+        }
     }
+    let data = StringViewArray::from(vec!["test"; 20000]).to_data();
+    c.bench_function("validate_utf8_view_array_data inline", |b| {
+        b.iter(|| validate_utf8_array(&data))
+    });
 
     let byte_array = BinaryArray::from_iter_values(std::iter::repeat_n(b"test", 20000));
     c.bench_function("byte_array_to_string_array 20000", |b| {
