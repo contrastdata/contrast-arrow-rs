@@ -608,14 +608,9 @@ impl ByteViewArrayDecoderDictionary {
     /// to `output`.
     fn read_keys(&mut self, output: &mut Vec<u16>, values: usize, len: usize) -> Result<usize> {
         if self.decoder.fits_u16() {
-            let start = output.len();
-            let read = self.decoder.read_u16(output, len)?;
-            let keys = &output[start..];
-            // The largest key shows whether any is invalid, without a branch per key.
-            if let Some(key) = keys.iter().copied().max()
-                && usize::from(key) >= values
-            {
-                return Err(general_err!("invalid key={} for dictionary", key));
+            let (read, largest) = self.decoder.read_u16(output, len)?;
+            if read != 0 && usize::from(largest) >= values {
+                return Err(general_err!("invalid key={} for dictionary", largest));
             }
             return Ok(read);
         }

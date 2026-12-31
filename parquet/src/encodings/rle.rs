@@ -520,11 +520,11 @@ impl RleDecoder {
     /// at most `limit` rows. Buffered indices may be read ahead as usual.
     #[cfg(feature = "arrow")]
     #[inline(never)]
-    pub(crate) fn read_indices(
+    pub(crate) fn read_indices<T: BitPacking + Clone>(
         &mut self,
         limit: usize,
-        indices: &mut [i32],
-    ) -> Result<(Option<i32>, usize)> {
+        indices: &mut [T],
+    ) -> Result<(Option<T>, usize)> {
         let n = self.get_batch_impl(indices, true)?;
         if n != 0 || self.rle_left == 0 {
             return Ok((None, n));
@@ -532,7 +532,7 @@ impl RleDecoder {
 
         let count = limit.min(self.rle_left as usize);
         self.rle_left -= count as u32;
-        Ok((Some(self.current_value.unwrap() as i32), count))
+        Ok((Some(T::from_u64(self.current_value.unwrap())), count))
     }
 
     #[inline(always)]

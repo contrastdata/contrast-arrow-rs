@@ -89,8 +89,8 @@ impl DictIndexDecoder {
     }
 
     /// Appends up to `len` indices, which must [fit 16 bits](Self::fits_u16), to `output`,
-    /// unpacking them there. Returns the number of indices read.
-    pub(crate) fn read_u16(&mut self, output: &mut Vec<u16>, len: usize) -> Result<usize> {
+    /// unpacking them there. Returns the number of indices read, and the largest or 0.
+    pub(crate) fn read_u16(&mut self, output: &mut Vec<u16>, len: usize) -> Result<(usize, u16)> {
         let len = len.min(self.max_remaining_values);
         let start = output.len();
         output.reserve(len);
@@ -100,15 +100,31 @@ impl DictIndexDecoder {
         let indices = &self.index_buf[self.index_offset..self.index_offset + buffered];
         output.extend(indices.iter().map(|&index| index as u16));
         self.index_offset += buffered;
+        let largest = |indices: &[u16]| indices.iter().copied().max().unwrap_or(0);
+        let mut most = largest(&output[start..]);
 
-        if buffered < len {
-            output.resize(start + len, 0);
-            let read = self.decoder.get_batch(&mut output[start + buffered..])?;
-            output.truncate(start + buffered + read);
+        output.resize(start + len, 0);
+        let mut read = buffered;
+        while read < len {
+            let rest = &mut output[start + read..];
+            let (repeated, count) = self.decoder.read_indices(len - read, rest)?;
+            if count == 0 {
+                break;
+            }
+            let rest = &mut rest[..count];
+            // A long run has one index to compare.
+            most = most.max(match repeated {
+                Some(index) => {
+                    rest.fill(index);
+                    index
+                }
+                None => largest(rest),
+            });
+            read += count;
         }
-        let read = output.len() - start;
+        output.truncate(start + read);
         self.max_remaining_values -= read;
-        Ok(read)
+        Ok((read, most))
     }
 
     #[inline(always)]
@@ -218,7 +234,12 @@ mod tests {
             for turn in 0.. {
                 let from = read.len();
                 let n = match turn % 4 {
-                    0 | 2 => decoder.read_u16(&mut read, step).unwrap(),
+                    0 | 2 => {
+                        let (n, largest) = decoder.read_u16(&mut read, step).unwrap();
+                        let expected = read[from..].iter().max();
+                        assert_eq!(largest, expected.copied().unwrap_or(0));
+                        n
+                    }
                     // Fills the buffer of 32-bit indices and leaves some in it.
                     1 => decoder
                         .read(step, |keys| {
