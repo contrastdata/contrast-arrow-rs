@@ -1052,34 +1052,29 @@ where
             let result_precision =
                 (result_scale + (p1 - s1).max(p2 - s2) + 1).min(T::MAX_PRECISION as i16) as u8;
 
-            let l_mul = T::Native::usize_as(10).pow_checked((result_scale - s1) as _)?;
-            let r_mul = T::Native::usize_as(10).pow_checked((result_scale - s2) as _)?;
+            // Only the operand with the smaller scale needs rescaling.
+            // Keep the checked multiply inside the operation so null rows
+            // never trigger an overflow.
+            let factor = T::Native::usize_as(10).pow_checked(s1.abs_diff(s2) as _)?;
 
             match op {
-                // Equal scales make both decimal multipliers one.
                 Op::Add | Op::AddWrapping if s1 == s2 => {
                     try_op!(l, l_s, r, r_s, l.add_checked(r))
                 }
                 Op::Sub | Op::SubWrapping if s1 == s2 => {
                     try_op!(l, l_s, r, r_s, l.sub_checked(r))
                 }
+                Op::Add | Op::AddWrapping if s1 < s2 => {
+                    try_op!(l, l_s, r, r_s, l.mul_checked(factor)?.add_checked(r))
+                }
+                Op::Sub | Op::SubWrapping if s1 < s2 => {
+                    try_op!(l, l_s, r, r_s, l.mul_checked(factor)?.sub_checked(r))
+                }
                 Op::Add | Op::AddWrapping => {
-                    try_op!(
-                        l,
-                        l_s,
-                        r,
-                        r_s,
-                        l.mul_checked(l_mul)?.add_checked(r.mul_checked(r_mul)?)
-                    )
+                    try_op!(l, l_s, r, r_s, l.add_checked(r.mul_checked(factor)?))
                 }
                 Op::Sub | Op::SubWrapping => {
-                    try_op!(
-                        l,
-                        l_s,
-                        r,
-                        r_s,
-                        l.mul_checked(l_mul)?.sub_checked(r.mul_checked(r_mul)?)
-                    )
+                    try_op!(l, l_s, r, r_s, l.sub_checked(r.mul_checked(factor)?))
                 }
                 _ => unreachable!(),
             }
@@ -1863,6 +1858,46 @@ mod tests {
                 scaled / r,
                 "{l} * 10^{mul_pow} / {r}"
             );
+        }
+    }
+
+    #[test]
+    fn test_mixed_scale_add_sub() {
+        let tens = Decimal128Array::from(vec![Some(-2), None, Some(3)])
+            .with_precision_and_scale(6, -1)
+            .unwrap();
+        let cents = Decimal128Array::from(vec![Some(125), Some(-50), Some(-25)])
+            .with_precision_and_scale(6, 2)
+            .unwrap();
+        let expected = |x, y| {
+            Decimal128Array::from(vec![Some(x), None, Some(y)])
+                .with_precision_and_scale(10, 2)
+                .unwrap()
+        };
+        for op in [add, add_wrapping] {
+            for (a, b) in [(&tens, &cents), (&cents, &tens)] {
+                assert_eq!(op(a, b).unwrap().as_ref(), &expected(-1875, 2975));
+            }
+        }
+        for op in [sub, sub_wrapping] {
+            assert_eq!(op(&tens, &cents).unwrap().as_ref(), &expected(-2125, 3025));
+            assert_eq!(op(&cents, &tens).unwrap().as_ref(), &expected(2125, -3025));
+        }
+
+        // The smaller-scale scalar overflows when rescaled, but only if
+        // there is a non-null pair.
+        let large = Decimal128Array::from(vec![10_i128.pow(37)])
+            .with_precision_and_scale(38, 0)
+            .unwrap();
+        let large = Scalar::new(large);
+        let null = Decimal128Array::new_null(1)
+            .with_precision_and_scale(6, 2)
+            .unwrap();
+        for op in [add, add_wrapping, sub, sub_wrapping] {
+            assert!(op(&large, &cents).is_err());
+            assert!(op(&cents, &large).is_err());
+            assert_eq!(op(&large, &null).unwrap().null_count(), 1);
+            assert_eq!(op(&null, &large).unwrap().null_count(), 1);
         }
     }
 
