@@ -131,6 +131,12 @@ pub trait ArrayReader: Send {
         selected.filter(&self.consume_batch()?)
     }
 
+    /// Whether the rows buffered take little memory each, so that many more than a batch can be
+    /// buffered for [`Self::consume_selected`] to take a few of them.
+    fn holds_keys(&mut self) -> bool {
+        false
+    }
+
     /// The rows of each decoded batch that this reader takes rows from, if it takes them from
     /// such, the first of which begins at the first row of the row group. The rows of one of
     /// them are returned without a copy, or with one if a selection leaves some out, but those of

@@ -1762,7 +1762,8 @@ fn evaluate_predicate(
 ///
 /// Where a mask selects few rows, it does so sooner, and joins the selected
 /// ones: the readers' buffers would grow to hold all rows between them, many
-/// times the size of a batch, and be copied each time that they do.
+/// times the size of a batch, and be copied each time that they do. Readers
+/// that hold keys of a dictionary buffer more rows, as those are small.
 fn read_mask_batch(
     array_reader: &mut dyn ArrayReader,
     mask_cursor: &mut MaskCursor,
@@ -1774,6 +1775,7 @@ fn read_mask_batch(
         // A mask for most rows fills a batch before that.
         false => batch_size.saturating_mul(2),
     };
+    let max_keys = max_rows.saturating_mul(4);
     let is_worth_filtering = |buffered: usize, selected: usize| {
         buffered >= max_rows
             || (max_rows < usize::MAX && buffered >= batch_size / 2 && selected <= buffered / 2)
@@ -1786,14 +1788,18 @@ fn read_mask_batch(
     while !is_full && selected_rows < batch_size && !mask_cursor.is_empty() {
         let mut filter_mask = FilterMaskAccumulator::default();
         let (mut buffered, mut selected) = (0, 0);
+        let mut limit = max_rows;
         array_reader.expect_selection();
 
-        while (buffered == 0 || !is_worth_filtering(buffered, selected))
-            && selected_rows + selected < batch_size
-            && !mask_cursor.is_empty()
-        {
+        while selected_rows + selected < batch_size && !mask_cursor.is_empty() {
+            if buffered > 0 && is_worth_filtering(buffered, selected) {
+                if buffered >= max_keys || !array_reader.holds_keys() {
+                    break;
+                }
+                limit = max_keys;
+            }
             let read = selected_rows + selected;
-            let Some(chunk) = mask_cursor.next_chunk(&mut ends, read, max_rows - buffered)? else {
+            let Some(chunk) = mask_cursor.next_chunk(&mut ends, read, limit - buffered)? else {
                 is_full = true;
                 break;
             };
