@@ -453,6 +453,12 @@ impl RleDecoder {
         }
     }
 
+    /// The number of bits that a bit-packed value takes.
+    #[cfg(feature = "arrow")]
+    pub(crate) fn bit_width(&self) -> u8 {
+        self.bit_width
+    }
+
     #[inline]
     pub fn set_data(&mut self, data: Bytes) -> Result<()> {
         if let Some(ref mut bit_reader) = self.bit_reader {
