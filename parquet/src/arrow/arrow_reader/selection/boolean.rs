@@ -251,7 +251,7 @@ pub(super) fn split_off_mask(
 }
 
 /// Position of the highest set bit in `mask`, scanning words from the end.
-fn last_set_bit_position(mask: &BooleanBuffer) -> Option<usize> {
+pub(super) fn last_set_bit_position(mask: &BooleanBuffer) -> Option<usize> {
     let chunks = mask.bit_chunks();
     let remainder = chunks.remainder_bits();
     if remainder != 0 {

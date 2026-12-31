@@ -48,6 +48,17 @@ pub trait ArrowPredicate: Send + 'static {
     /// * `true`:the row should be returned
     /// * `false` or `null`: the row should not be returned
     fn evaluate(&mut self, batch: RecordBatch) -> Result<BooleanArray, ArrowError>;
+
+    /// Whether [`evaluate`](Self::evaluate) may also be given rows that a [`RowSelection`] skips,
+    /// whose results are not used.
+    ///
+    /// That saves the copy of the others when a selection skips few rows. A predicate that may
+    /// fail for some value must not allow it, as those rows are no part of the result.
+    ///
+    /// [`RowSelection`]: crate::arrow::arrow_reader::RowSelection
+    fn takes_skipped_rows(&self) -> bool {
+        false
+    }
 }
 
 /// An [`ArrowPredicate`] created from an [`FnMut`] and a [`ProjectionMask`]

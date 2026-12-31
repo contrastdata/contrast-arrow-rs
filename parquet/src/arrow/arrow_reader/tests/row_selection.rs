@@ -18,6 +18,10 @@
 //! Row selection and skipping for flat and nested data, including randomized selections.
 
 use super::*;
+use crate::arrow::array_reader::ArrayReader;
+use crate::arrow::arrow_reader::{
+    ReadPlanBuilder, RowSelectionCursor, RowSelectionPolicy, read_mask_batch,
+};
 
 /// Given a RecordBatch containing all the column data, return the expected batches given
 /// a `batch_size` and `selection`
@@ -354,6 +358,154 @@ fn test_list_selection_fuzz() {
                 batch_offset += selector.row_count;
                 actual_offset += selector.row_count;
             }
+        }
+    }
+}
+
+/// Reads its positions, and counts how many of them it held at once.
+struct Positions {
+    data_type: ArrowDataType,
+    decoded: Option<usize>,
+    next: i64,
+    held: Vec<i64>,
+    most_held: usize,
+}
+
+impl ArrayReader for Positions {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn get_data_type(&self) -> &ArrowDataType {
+        &self.data_type
+    }
+
+    fn read_records(&mut self, rows: usize) -> Result<usize> {
+        self.held.extend(self.next..self.next + rows as i64);
+        self.next += rows as i64;
+        self.most_held = self.most_held.max(self.held.len());
+        Ok(rows)
+    }
+
+    fn consume_batch(&mut self) -> Result<ArrayRef> {
+        let rows: ArrayRef = Arc::new(Int64Array::from(std::mem::take(&mut self.held)));
+        let ArrowDataType::Struct(fields) = &self.data_type else {
+            unreachable!()
+        };
+        Ok(Arc::new(StructArray::new(fields.clone(), vec![rows], None)))
+    }
+
+    fn batch_rows(&self) -> Option<usize> {
+        self.decoded
+    }
+
+    fn skip_records(&mut self, rows: usize) -> Result<usize> {
+        self.next += rows as i64;
+        Ok(rows)
+    }
+
+    fn get_def_levels(&self) -> Option<&[i16]> {
+        None
+    }
+
+    fn get_rep_levels(&self) -> Option<&[i16]> {
+        None
+    }
+
+    fn max_def_level(&self) -> i16 {
+        0
+    }
+}
+
+#[test]
+fn masks_for_few_rows_hold_few_others() {
+    let (rows, batch_size) = (40_000, 1_000);
+    let mut rng = StdRng::seed_from_u64(3);
+    for kept in [0.001, 0.08, 0.3, 0.55, 0.9, 0.999] {
+        let mask = BooleanBuffer::from_iter((0..rows).map(|_| rng.random_bool(kept)));
+        let selected: Vec<i64> = mask.set_indices().map(|row| row as i64).collect();
+        for decoded in [None, Some(batch_size)] {
+            let fields = vec![Field::new("row", ArrowDataType::Int64, false)];
+            let mut reader = Positions {
+                data_type: ArrowDataType::Struct(fields.into()),
+                decoded,
+                next: 0,
+                held: vec![],
+                most_held: 0,
+            };
+            let selection = RowSelection::from_boolean_buffer(mask.clone());
+            let mut plan = ReadPlanBuilder::new(batch_size)
+                .with_selection(Some(selection))
+                .with_row_selection_policy(RowSelectionPolicy::Mask)
+                .build();
+            let RowSelectionCursor::Mask(cursor) = plan.row_selection_cursor_mut() else {
+                unreachable!()
+            };
+            let mut found = vec![];
+            while let Some(batch) = read_mask_batch(&mut reader, cursor, batch_size).unwrap() {
+                assert!(batch.num_rows() <= batch_size);
+                found
+                    .extend_from_slice(batch.column(0).as_primitive::<types::Int64Type>().values());
+            }
+            assert_eq!(found, selected);
+            assert!(reader.most_held <= 2 * batch_size, "{kept} {decoded:?}");
+        }
+    }
+}
+
+#[test]
+fn masks_and_selectors_read_the_same_batches() {
+    let rows = 20_000;
+    let numbers = || (0..rows).map(|row| (row % 13 != 0).then_some(row));
+    let strings = || numbers().map(|row| row.map(|row| format!("a string of row {}", row % 700)));
+    let mut lists = ListBuilder::new(Int32Builder::new());
+    numbers().for_each(|row| match row {
+        Some(row) => lists.append_value((0..row % 4).map(Some)),
+        None => lists.append_null(),
+    });
+    let columns: [(&str, ArrayRef); 4] = [
+        ("number", Arc::new(Int32Array::from_iter(numbers()))),
+        ("string", Arc::new(StringViewArray::from_iter(strings()))),
+        ("list", Arc::new(lists.finish())),
+        (
+            "key",
+            Arc::new(
+                strings()
+                    .map(|string| string.unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .iter()
+                    .map(|string| string.as_str())
+                    .collect::<DictionaryArray<types::Int32Type>>(),
+            ),
+        ),
+    ];
+    let batch = RecordBatch::try_from_iter(columns).unwrap();
+    let mut file = vec![];
+    let mut writer = ArrowWriter::try_new(&mut file, batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let file = Bytes::from(file);
+
+    let mut rng = StdRng::seed_from_u64(5);
+    for kept in [0.002, 0.08, 0.45, 0.7, 0.99] {
+        let mask = BooleanBuffer::from_iter((0..rows).map(|_| rng.random_bool(kept)));
+        // With the column of keys, and without, which joins what is read in pieces.
+        for columns in [vec![0, 1, 2, 3], vec![0, 1, 2]] {
+            let [masked, selected] =
+                [RowSelectionPolicy::Mask, RowSelectionPolicy::Selectors].map(|policy| {
+                    let builder = ParquetRecordBatchReaderBuilder::try_new(file.clone()).unwrap();
+                    let projection =
+                        ProjectionMask::roots(builder.parquet_schema(), columns.iter().copied());
+                    (builder.with_projection(projection))
+                        .with_batch_size(512)
+                        .with_row_selection(RowSelection::from_boolean_buffer(mask.clone()))
+                        .with_row_selection_policy(policy)
+                        .build()
+                        .unwrap()
+                        .collect::<Result<Vec<_>, _>>()
+                        .unwrap()
+                });
+            assert_eq!(masked, selected, "{kept} {columns:?}");
         }
     }
 }

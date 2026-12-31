@@ -157,6 +157,56 @@ impl RowSelectionCursor {
     }
 }
 
+/// Ends the batches that a [`ParquetRecordBatchReader`] returns where decoded batches of its
+/// columns end (see [`ArrayReader::batch_rows`]), so that none of those is split between two of
+/// them: it would be copied in pieces, and joined with a piece of the next.
+///
+/// [`ParquetRecordBatchReader`]: crate::arrow::arrow_reader::ParquetRecordBatchReader
+/// [`ArrayReader::batch_rows`]: crate::arrow::array_reader::ArrayReader::batch_rows
+#[derive(Debug)]
+pub(crate) struct BatchEnds {
+    /// The rows to return at most.
+    batch_size: usize,
+    /// The rows of a decoded batch, if there are such.
+    decoded: Option<usize>,
+    /// The end of the decoded batch that rows were last read of.
+    end: usize,
+}
+
+impl BatchEnds {
+    pub(crate) fn new(batch_size: usize, decoded: Option<usize>) -> Self {
+        Self {
+            batch_size,
+            decoded: decoded.filter(|&rows| rows > 0),
+            end: 0,
+        }
+    }
+
+    /// How many selected rows to read next, of those from `start` on, which is one, and the row
+    /// to stop before, behind the `read` ones of this batch. `None` if the batch is to end here:
+    /// it is full, or the next decoded batch, of which `selected_until(end)` rows are selected
+    /// from `start` to its end, does not fit in it.
+    pub(crate) fn next(
+        &mut self,
+        start: usize,
+        read: usize,
+        selected_until: impl FnOnce(usize) -> usize,
+    ) -> Option<(usize, usize)> {
+        let room = self.batch_size - read;
+        let Some(decoded) = self.decoded else {
+            return (room > 0).then_some((room, usize::MAX));
+        };
+        if start >= self.end {
+            let end = (start / decoded + 1) * decoded;
+            if read > 0 && selected_until(end) > room {
+                return None;
+            }
+            self.end = end;
+        }
+        (room > 0).then_some((room, self.end))
+    }
+}
+
 /// Cursor for iterating a selector-backed [`RowSelection`]
 ///
 /// This is best for sparse selections where large contiguous
@@ -172,6 +222,41 @@ impl SelectorsCursor {
     /// Returns `true` when no further rows remain
     pub fn is_empty(&self) -> bool {
         self.selectors.is_empty()
+    }
+
+    /// How many rows are selected before the row `end`.
+    fn selected_until(&self, end: usize) -> usize {
+        let (mut position, mut selected) = (self.position, 0);
+        for selector in &self.selectors {
+            let rows = selector.row_count.min(end.saturating_sub(position));
+            if rows == 0 && selector.row_count > 0 {
+                break;
+            }
+            selected += if selector.skip { 0 } else { rows };
+            position += selector.row_count;
+        }
+        selected
+    }
+
+    /// Returns how many rows to read next, behind `read` rows of the batch that `ends` ends, and
+    /// moves past them. The next selector must select rows. `None` if the batch ends here.
+    pub(crate) fn next_rows(&mut self, ends: &mut BatchEnds, read: usize) -> Option<usize> {
+        let start = self.position;
+        let (room, end) = ends.next(start, read, |end| self.selected_until(end))?;
+        let rows = room.min(end - start);
+        let selector = self.next_selector();
+        if selector.row_count <= rows {
+            return Some(selector.row_count);
+        }
+        self.return_selector(RowSelector::select(selector.row_count - rows));
+        Some(rows)
+    }
+
+    /// Whether the next rows are selected ones.
+    pub(crate) fn selects_next(&self) -> bool {
+        self.selectors
+            .front()
+            .is_some_and(|selector| !selector.skip && selector.row_count > 0)
     }
 
     /// Return the next [`RowSelector`]
@@ -319,13 +404,16 @@ impl MaskCursor {
     /// The [`ReadPlan`](crate::arrow::arrow_reader::ReadPlan) removes trailing
     /// skips before constructing this cursor. Callers therefore only invoke
     /// this method for a non-empty mask that has another selected row.
-    pub(crate) fn next_chunk(&mut self, batch_size: usize) -> Result<MaskChunk, ParquetError> {
-        debug_assert!(batch_size > 0);
+    ///
+    /// Reads behind `read` rows of the batch that `ends` ends. `None` if that is before the next
+    /// selected row. The chunk has at most `max_rows` rows, which must not be 0, selected or not.
+    pub(crate) fn next_chunk(
+        &mut self,
+        ends: &mut BatchEnds,
+        read: usize,
+        max_rows: usize,
+    ) -> Result<Option<MaskChunk>, ParquetError> {
         debug_assert!(!self.is_empty());
-
-        if self.loaded_row_ranges.is_none() {
-            return Ok(self.next_mask_chunk_non_empty(batch_size));
-        }
 
         let mask_start = self.next_selected_row().ok_or_else(|| {
             ParquetError::General(
@@ -334,21 +422,32 @@ impl MaskCursor {
                     .to_string(),
             )
         })?;
+        let selected_until = |end: usize| {
+            let end = end.min(self.mask.len());
+            self.mask
+                .slice(mask_start, end - mask_start)
+                .count_set_bits()
+        };
+        let Some((rows, mut end)) = ends.next(mask_start, read, selected_until) else {
+            return Ok(None);
+        };
 
-        let loaded_range_end = self
-            .loaded_row_ranges
-            .as_ref()
-            .and_then(|ranges| ranges.end_containing(mask_start))
-            .ok_or_else(|| {
+        if let Some(ranges) = &self.loaded_row_ranges {
+            let loaded_end = ranges.end_containing(mask_start).ok_or_else(|| {
                 ParquetError::General(format!(
                     "Internal Error: selected row {mask_start} has no loaded page range"
                 ))
             })?;
+            end = end.min(loaded_end);
+        }
 
-        Ok(self.scan_chunk(
-            mask_start,
-            loaded_range_end.min(self.mask.len()),
-            batch_size,
+        Ok(Some(
+            self.scan_chunk(
+                mask_start,
+                end.min(self.mask.len())
+                    .min(mask_start.saturating_add(max_rows)),
+                rows,
+            ),
         ))
     }
 
@@ -414,6 +513,13 @@ impl LoadedRowRanges {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+
+    /// The next chunk of a batch of its own, of up to `batch_size` rows.
+    fn next_chunk(cursor: &mut MaskCursor, batch_size: usize) -> Result<MaskChunk, ParquetError> {
+        let chunk = cursor.next_chunk(&mut BatchEnds::new(batch_size, None), 0, usize::MAX)?;
+        Ok(chunk.expect("rows fit in an empty batch"))
+    }
 
     /// Compare chunks with the selected row positions, independently of how
     /// the cursor scans the bitmap. A chunk may consume at most `batch_size`
@@ -440,7 +546,7 @@ mod tests {
                 .take_while(|&&row| row < end)
                 .count();
             let last = selected[next + count - 1];
-            let chunk = cursor.next_chunk(batch_size).unwrap();
+            let chunk = next_chunk(&mut cursor, batch_size).unwrap();
             assert_eq!(chunk.initial_skip, first - position);
             assert_eq!(chunk.mask_start, first);
             assert_eq!(chunk.chunk_rows, last + 1 - first);
@@ -551,11 +657,11 @@ mod tests {
             position: 0,
             loaded_row_ranges: Some(Arc::new(LoadedRowRanges(vec![0..65, 66..130]))),
         };
-        let chunk = cursor.next_chunk(1024).unwrap();
+        let chunk = next_chunk(&mut cursor, 1024).unwrap();
         assert_eq!(chunk.chunk_rows, 65);
         assert_eq!(chunk.selected_rows, 65);
         assert_eq!(cursor.position, 65);
-        let err = cursor.next_chunk(1024).unwrap_err();
+        let err = next_chunk(&mut cursor, 1024).unwrap_err();
         assert!(
             err.to_string()
                 .contains("selected row 65 has no loaded page range")
@@ -569,7 +675,7 @@ mod tests {
         for (policy, expect_mask) in [
             (RowSelectionPolicy::Mask, true),
             (RowSelectionPolicy::Selectors, false),
-            (RowSelectionPolicy::Auto { threshold: 2 }, false),
+            (RowSelectionPolicy::Auto { threshold: 1 }, false),
             (RowSelectionPolicy::Auto { threshold: 3 }, true),
         ] {
             for selection in [
@@ -617,7 +723,7 @@ mod tests {
             unreachable!()
         };
 
-        let chunk = cursor.next_chunk(10).unwrap();
+        let chunk = next_chunk(&mut cursor, 10).unwrap();
         assert_eq!(chunk.chunk_rows, 1);
         assert!(cursor.is_empty());
     }
@@ -647,5 +753,88 @@ mod tests {
         assert_eq!(second.selected_rows, 1);
 
         assert!(cursor.next_mask_chunk(2).is_none());
+    }
+
+    /// The rows of each batch that a reader returns of `selection`, as [`BatchEnds`] ends them.
+    fn batches(
+        selection: &RowSelection,
+        strategy: RowSelectionStrategy,
+        batch_size: usize,
+        decoded: Option<usize>,
+        max_rows: usize,
+    ) -> Vec<Vec<usize>> {
+        let mut cursor = strategy.build_cursor(selection.clone().trim(), None);
+        let mut batches = vec![];
+        loop {
+            let mut ends = BatchEnds::new(batch_size, decoded);
+            let mut batch = vec![];
+            match &mut cursor {
+                RowSelectionCursor::Mask(cursor) => {
+                    while batch.len() < batch_size && !cursor.is_empty() {
+                        let chunk = cursor.next_chunk(&mut ends, batch.len(), max_rows).unwrap();
+                        let Some(chunk) = chunk else { break };
+                        assert!(chunk.chunk_rows <= max_rows);
+                        let selected = cursor.mask_values_for(&chunk).unwrap();
+                        let rows = selected.values().set_indices();
+                        batch.extend(rows.map(|row| chunk.mask_start + row));
+                    }
+                }
+                RowSelectionCursor::Selectors(cursor) => {
+                    while batch.len() < batch_size && !cursor.is_empty() {
+                        if cursor.selects_next() {
+                            let start = cursor.position;
+                            let Some(rows) = cursor.next_rows(&mut ends, batch.len()) else {
+                                break;
+                            };
+                            batch.extend(start..start + rows);
+                        } else {
+                            cursor.next_selector();
+                        }
+                    }
+                }
+                RowSelectionCursor::All => unreachable!(),
+            }
+            if batch.is_empty() {
+                return batches;
+            }
+            batches.push(batch);
+        }
+    }
+
+    #[test]
+    fn batches_end_where_decoded_batches_do() {
+        let mut rng = StdRng::seed_from_u64(7);
+        for case in 0..300 {
+            let rows = rng.random_range(1..500);
+            let (kept, batch_size) = ([0.02, 0.4, 0.9, 0.99, 1.0][case % 5], 32);
+            let mask = BooleanBuffer::from_iter((0..rows).map(|_| rng.random_bool(kept)));
+            let selected: Vec<usize> = mask.set_indices().collect();
+            let selection = RowSelection::from_boolean_buffer(mask);
+            for decoded in [None, Some(32), Some(20), Some(80)] {
+                let [masked, selectors] =
+                    [RowSelectionStrategy::Mask, RowSelectionStrategy::Selectors].map(|strategy| {
+                        batches(&selection, strategy, batch_size, decoded, usize::MAX)
+                    });
+                assert_eq!(masked, selectors);
+                for max_rows in [1, 7, 64] {
+                    let mask = RowSelectionStrategy::Mask;
+                    let short = batches(&selection, mask, batch_size, decoded, max_rows);
+                    assert_eq!(masked, short);
+                }
+                assert_eq!(masked.concat(), selected);
+                let Some(decoded) = decoded.filter(|&decoded| decoded <= batch_size) else {
+                    let full = masked.iter().rev().skip(1);
+                    assert!(decoded.is_some() || full.clone().all(|b| b.len() == batch_size));
+                    continue;
+                };
+                for pair in masked.windows(2) {
+                    let next = pair[1][0] / decoded;
+                    // The next decoded batch is not split, and did not fit.
+                    assert!(pair[0].last().unwrap() / decoded < next);
+                    let rows = pair[1].iter().filter(|&row| row / decoded == next);
+                    assert!(pair[0].len() + rows.count() > batch_size);
+                }
+            }
+        }
     }
 }

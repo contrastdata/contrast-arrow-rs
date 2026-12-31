@@ -348,11 +348,22 @@ impl ArrayReader for SharedArrayReader {
         self.concat(parts.collect::<Result<_>>()?)
     }
 
+    fn batch_rows(&self) -> Option<usize> {
+        Some(self.key.batch_size)
+    }
+
     fn consume_selected(&mut self, selected: &SelectedRows) -> Result<ArrayRef> {
         if self.parts.is_empty() {
             return selected.filter(&self.consume_batch()?);
         }
         self.take_inner()?;
+        if self.parts.len() == 1
+            && let Some(part) = self.parts.pop_if(|part| part.rows == part.selected.len())
+        {
+            // Filtered by what all columns share, before keys are looked up.
+            let rows = part.batch.slice(part.start, part.rows);
+            return unpack(selected.filter(&rows)?);
+        }
         let (mut start, mut arrays) = (0, vec![]);
         for part in std::mem::take(&mut self.parts) {
             let wanted = selected.mask().slice(start, part.rows);

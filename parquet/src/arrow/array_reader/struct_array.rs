@@ -98,6 +98,10 @@ impl ArrayReader for StructArrayReader {
         }
     }
 
+    fn batch_rows(&self) -> Option<usize> {
+        self.children.iter().find_map(|child| child.batch_rows())
+    }
+
     fn consume_selected(&mut self, selected: &SelectedRows) -> Result<ArrayRef> {
         let DataType::Struct(fields) = &self.data_type else {
             return selected.filter(&self.consume_batch()?);
