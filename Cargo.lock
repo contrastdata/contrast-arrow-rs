@@ -348,6 +348,7 @@ dependencies = [
  "half",
  "num-integer",
  "num-traits",
+ "simdutf8",
 ]
 
 [[package]]

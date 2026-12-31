@@ -51,6 +51,39 @@ fn validate_benchmark(c: &mut Criterion) {
         b.iter(|| validate_utf8_array(&str_arr))
     });
 
+    // Strings long enough to span SIMD blocks, in ASCII and in two bytes per letter
+    for (name, string) in [
+        (
+            "ascii",
+            "https://example.com/catalogue/item?id=1234567&from=search",
+        ),
+        ("cyrillic", "купить билеты на поезд москва санкт-петербург"),
+    ] {
+        let str_arr = StringArray::from(vec![string; 20000]).to_data();
+        c.bench_function(&format!("validate_utf8_array_data {name} 20000"), |b| {
+            b.iter(|| validate_utf8_array(&str_arr))
+        });
+        // As few strings as a dictionary of a small batch has
+        let str_arr = StringArray::from(vec![string; 8]).to_data();
+        c.bench_function(&format!("validate_utf8_array_data {name} 8"), |b| {
+            b.iter(|| validate_utf8_array(&str_arr))
+        });
+        // Views of strings that follow each other in one buffer, or of one string of a large one
+        let str_arr = StringArray::from(vec![string; 20000]);
+        let views = StringViewArray::from(&str_arr);
+        for (kind, views) in [("all", views.slice(0, 20000)), ("one", views.slice(0, 1))] {
+            let data = views.to_data();
+            c.bench_function(
+                &format!("validate_utf8_view_array_data {name} {kind}"),
+                |b| b.iter(|| validate_utf8_array(&data)),
+            );
+        }
+    }
+    let data = StringViewArray::from(vec!["test"; 20000]).to_data();
+    c.bench_function("validate_utf8_view_array_data inline", |b| {
+        b.iter(|| validate_utf8_array(&data))
+    });
+
     let byte_array = BinaryArray::from_iter_values(std::iter::repeat_n(b"test", 20000));
     c.bench_function("byte_array_to_string_array 20000", |b| {
         b.iter(|| StringArray::from(BinaryArray::from(byte_array.to_data())))

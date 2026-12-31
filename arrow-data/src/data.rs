@@ -281,7 +281,7 @@ fn utf8_span<'a, T: ArrowNativeType>(
 ) -> Option<(usize, usize, &'a str)> {
     let first = offsets.first()?.to_usize()?;
     let last = offsets.last()?.to_usize()?;
-    let values_str = std::str::from_utf8(values.get(first..last)?).ok()?;
+    let values_str = simdutf8::basic::from_utf8(values.get(first..last)?).ok()?;
     Some((first, last, values_str))
 }
 
