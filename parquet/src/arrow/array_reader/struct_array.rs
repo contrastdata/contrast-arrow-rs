@@ -98,6 +98,12 @@ impl ArrayReader for StructArrayReader {
         }
     }
 
+    fn holds_keys(&mut self) -> bool {
+        !self.nullable
+            && !self.children.is_empty()
+            && self.children.iter_mut().all(|child| child.holds_keys())
+    }
+
     fn batch_rows(&self) -> Option<usize> {
         self.children.iter().find_map(|child| child.batch_rows())
     }

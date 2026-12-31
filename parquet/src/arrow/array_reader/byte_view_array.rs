@@ -131,6 +131,10 @@ impl ArrayReader for ByteViewArrayReader {
         self.record_reader.values_mut().keep_keys();
     }
 
+    fn holds_keys(&mut self) -> bool {
+        self.record_reader.values_mut().holds_keys()
+    }
+
     fn consume_selected(&mut self, selected: &SelectedRows) -> Result<ArrayRef> {
         let (buffer, null_buffer) = self.consume_values();
         buffer.into_selected_array(null_buffer, &self.data_type, selected)
