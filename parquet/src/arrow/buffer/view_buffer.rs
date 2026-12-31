@@ -21,7 +21,7 @@ use crate::errors::{ParquetError, Result};
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt16Type;
 use arrow_array::{Array, ArrayRef, BinaryViewArray, StringViewArray, UInt16Array};
-use arrow_buffer::{Buffer, NullBuffer, ScalarBuffer};
+use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, ScalarBuffer};
 use arrow_schema::DataType as ArrowType;
 use std::sync::Arc;
 
@@ -115,12 +115,22 @@ impl ViewBuffer {
             return selected.filter(&self.into_array(null_buffer, data_type));
         };
         let nulls = null_buffer.and_then(|b| NullBuffer::from_unsliced_buffer(b, keys.len()));
+        if nulls.is_none() && selected.mask().len() == keys.len() {
+            self.views = look_up_selected(&keys, selected.mask().values(), &dictionary.views);
+            self.buffers.clone_from(&dictionary.buffers);
+            return Ok(self.array_with(None, data_type));
+        }
         let keys = selected.filter(&UInt16Array::try_new(keys.into(), nulls)?)?;
         let keys = keys
             .as_primitive_opt::<UInt16Type>()
             .ok_or_else(|| general_err!("filtered dictionary keys are of another type"))?;
         self.set_values(keys.values(), &dictionary);
         Ok(self.array_with(keys.nulls().cloned(), data_type))
+    }
+
+    /// Whether the values are kept as keys, which take an eighth of the memory of views.
+    pub fn holds_keys(&self) -> bool {
+        self.keys.is_some()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -156,6 +166,27 @@ impl ViewBuffer {
             _ => panic!("Unsupported data type: {data_type}"),
         }
     }
+}
+
+/// The views of those of `keys` that are set in `mask`, which has a bit for each of them. Going by
+/// the bits saves a list of the rows that they stand for.
+fn look_up_selected(keys: &[u16], mask: &BooleanBuffer, views: &[u128]) -> Vec<u128> {
+    debug_assert_eq!(keys.len(), mask.len());
+    let mut selected = Vec::with_capacity(mask.count_set_bits());
+    let words = mask.bit_chunks();
+    for (keys, mut word) in keys.chunks(64).zip(words.iter_padded()) {
+        if word == u64::MAX {
+            selected.extend(keys.iter().map(|&key| views[usize::from(key)]));
+            continue;
+        }
+        // The number of rows is known, which spares a check of the capacity for each.
+        selected.extend((0..word.count_ones()).map(|_| {
+            let key = keys[word.trailing_zeros() as usize];
+            word &= word - 1;
+            views[usize::from(key)]
+        }));
+    }
+    selected
 }
 
 impl ValuesBuffer for ViewBuffer {
