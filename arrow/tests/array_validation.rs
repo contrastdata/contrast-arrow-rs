@@ -527,6 +527,52 @@ fn test_validate_large_utf8_content() {
     check_utf8_validation::<i64>(DataType::LargeUtf8);
 }
 
+/// Tests strings long enough to be checked in blocks: each byte of the text in turn is
+/// made invalid, or lies between two strings.
+fn check_long_utf8_validation<T: ArrowNativeType>(data_type: DataType) {
+    let text = "Aйц漢🙀".repeat(20);
+    let array = |bytes: &[u8], middle: usize| {
+        let offsets = [0, middle, bytes.len()].map(|v| T::from_usize(v).unwrap());
+        ArrayData::try_new(
+            data_type.clone(),
+            2,
+            None,
+            0,
+            vec![Buffer::from_slice_ref(offsets), Buffer::from(bytes)],
+            vec![],
+        )
+    };
+    let half = text.len() / 2;
+    for i in 0..text.len() {
+        let split = array(text.as_bytes(), i);
+        if text.is_char_boundary(i) {
+            split.unwrap();
+        } else {
+            assert_eq!(
+                split.unwrap_err().to_string(),
+                "Invalid argument error: incomplete utf-8 byte sequence from index 0"
+            );
+        }
+        let mut bytes = text.clone().into_bytes();
+        bytes[i] = 0xff;
+        let (index, range) = match i < half {
+            true => (0, 0..half),
+            false => (1, half..text.len()),
+        };
+        let error = array(&bytes, half).unwrap_err().to_string();
+        let expected = format!(
+            "Invalid argument error: Invalid UTF8 sequence at string index {index} ({range:?})"
+        );
+        assert!(error.starts_with(&expected), "{error}");
+    }
+}
+
+#[test]
+fn test_validate_long_utf8() {
+    check_long_utf8_validation::<i32>(DataType::Utf8);
+    check_long_utf8_validation::<i64>(DataType::LargeUtf8);
+}
+
 /// Tests that offsets are at valid codepoint boundaries
 fn check_utf8_char_boundary<T: ArrowNativeType>(data_type: DataType) {
     let data_buffer = Buffer::from("🙀".as_bytes());

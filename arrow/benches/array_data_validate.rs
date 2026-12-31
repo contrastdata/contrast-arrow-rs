@@ -51,6 +51,25 @@ fn validate_benchmark(c: &mut Criterion) {
         b.iter(|| validate_utf8_array(&str_arr))
     });
 
+    // Strings long enough to span SIMD blocks, in ASCII and in two bytes per letter
+    for (name, string) in [
+        (
+            "ascii",
+            "https://example.com/catalogue/item?id=1234567&from=search",
+        ),
+        ("cyrillic", "купить билеты на поезд москва санкт-петербург"),
+    ] {
+        let str_arr = StringArray::from(vec![string; 20000]).to_data();
+        c.bench_function(&format!("validate_utf8_array_data {name} 20000"), |b| {
+            b.iter(|| validate_utf8_array(&str_arr))
+        });
+        // As few strings as a dictionary of a small batch has
+        let str_arr = StringArray::from(vec![string; 8]).to_data();
+        c.bench_function(&format!("validate_utf8_array_data {name} 8"), |b| {
+            b.iter(|| validate_utf8_array(&str_arr))
+        });
+    }
+
     let byte_array = BinaryArray::from_iter_values(std::iter::repeat_n(b"test", 20000));
     c.bench_function("byte_array_to_string_array 20000", |b| {
         b.iter(|| StringArray::from(BinaryArray::from(byte_array.to_data())))
