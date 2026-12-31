@@ -884,3 +884,50 @@ fn test_raw_repetition() {
         assert_eq!(full.column(idx), projected.column(0));
     }
 }
+
+#[test]
+fn reader_metadata_serves_other_files_of_its_parquet_schema() {
+    let write = |fields: Vec<Field>, values: Vec<i32>| {
+        let schema = Arc::new(Schema::new(fields));
+        let columns = schema
+            .fields()
+            .iter()
+            .map(|_| Arc::new(Int32Array::from(values.clone())) as ArrayRef)
+            .collect();
+        let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
+        let mut file = vec![];
+        let mut writer = ArrowWriter::try_new(&mut file, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        Bytes::from(file)
+    };
+    let int = |name: &str| Field::new(name, ArrowDataType::Int32, false);
+    // The first file is read with its row numbers, and so is what it serves.
+    let row_number = Arc::new(
+        Field::new("row_number", ArrowDataType::Int64, false).with_extension_type(RowNumber),
+    );
+    let options = ArrowReaderOptions::new()
+        .with_virtual_columns(vec![row_number])
+        .unwrap();
+    let first = write(vec![int("a"), int("b")], vec![1, 2, 3]);
+    let first = ArrowReaderMetadata::load(&first, options).unwrap();
+
+    let second = write(vec![int("a"), int("b")], vec![4, 5]);
+    let metadata = ArrowReaderMetadata::load(&second, ArrowReaderOptions::new()).unwrap();
+    let reader_metadata = first.with_metadata(metadata.metadata().clone()).unwrap();
+    assert!(Arc::ptr_eq(first.schema(), reader_metadata.schema()));
+    let batch = ParquetRecordBatchReaderBuilder::new_with_metadata(second, reader_metadata)
+        .build()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(batch.schema().fields(), first.schema().fields());
+    assert_eq!(batch.column(1).as_ref(), &Int32Array::from(vec![4, 5]));
+    assert_eq!(batch.column(2).as_ref(), &Int64Array::from(vec![0, 1]));
+
+    // A file of another schema is not read as this one.
+    let other = write(vec![int("a"), int("c")], vec![4, 5]);
+    let other = ArrowReaderMetadata::load(&other, ArrowReaderOptions::new()).unwrap();
+    assert!(first.with_metadata(other.metadata().clone()).is_err());
+}
