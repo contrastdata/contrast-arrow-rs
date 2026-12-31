@@ -641,19 +641,33 @@ fn collect_bool(len: usize, neg: bool, avx2: bool, f: impl Fn(usize) -> bool) ->
 
     let chunks = len / 64;
     let remainder = len % 64;
-    buffer.extend((0..chunks).map(|chunk| {
-        let mut packed = 0;
-        for group in (0..64).step_by(GROUP) {
-            packed |= pack(chunk * 64 + group, GROUP) << group;
-        }
-        if neg { !packed } else { packed }
-    }));
+    pack_words(&mut buffer, chunks, neg, &f);
 
     if remainder != 0 {
         let packed = pack(chunks * 64, remainder);
         buffer.push(if neg { !packed } else { packed });
     }
     BooleanBuffer::new(buffer.into(), 0, len)
+}
+
+/// Appends `words` whole words of [`collect_bool`]
+///
+/// This is a function of its own as LLVM otherwise may unroll all 64 rows of a word before it
+/// vectorizes them, depending on what else its caller has inlined, which is 4 times slower for
+/// 16-bit values
+#[inline(never)]
+fn pack_words(buffer: &mut Vec<u64>, words: usize, neg: bool, f: &impl Fn(usize) -> bool) {
+    buffer.extend((0..words).map(|word| {
+        let mut packed = 0;
+        for group in (0..64).step_by(GROUP) {
+            let mut bits = 0;
+            for bit_idx in 0..GROUP {
+                bits |= (f(word * 64 + group + bit_idx) as u64) << bit_idx;
+            }
+            packed |= bits << group;
+        }
+        if neg { !packed } else { packed }
+    }));
 }
 
 /// [`collect_bool`] compiled for AVX2, which packs whole words
