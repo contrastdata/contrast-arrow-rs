@@ -28,7 +28,7 @@ use crate::column::reader::decoder::{ColumnValueDecoder, normalize_fixed_len_byt
 use crate::errors::{ParquetError, Result};
 use crate::schema::types::ColumnDescPtr;
 use arrow_array::{
-    ArrayRef, Decimal32Array, Decimal64Array, Decimal128Array, Decimal256Array,
+    Array, ArrayRef, Decimal32Array, Decimal64Array, Decimal128Array, Decimal256Array,
     FixedSizeBinaryArray, Float16Array, IntervalDayTimeArray, IntervalYearMonthArray,
     OffsetSizeTrait,
 };
@@ -168,6 +168,47 @@ impl FixedLenByteArrayReader {
     }
 }
 
+/// The width is fixed for the column. Give sign extension a constant length
+/// so it can use fixed-size loads instead of copying a variable number of
+/// bytes for every decimal.
+fn decode_decimal128(binary: &FixedSizeBinaryArray) -> Decimal128Array {
+    fn decode<const N: usize>(binary: &FixedSizeBinaryArray) -> Decimal128Array {
+        let (chunks, remainder) = binary.value_data().as_chunks::<N>();
+        debug_assert!(remainder.is_empty());
+        let values: Vec<_> = chunks
+            .iter()
+            .map(|bytes| {
+                // Put the sign bit at the top, then shift it down arithmetically.
+                let mut word = [0; 16];
+                word[..N].copy_from_slice(bytes);
+                i128::from_be_bytes(word) >> (8 * (16 - N))
+            })
+            .collect();
+        Decimal128Array::new(values.into(), binary.nulls().cloned())
+    }
+
+    match binary.value_length() {
+        1 => decode::<1>(binary),
+        2 => decode::<2>(binary),
+        3 => decode::<3>(binary),
+        4 => decode::<4>(binary),
+        5 => decode::<5>(binary),
+        6 => decode::<6>(binary),
+        7 => decode::<7>(binary),
+        8 => decode::<8>(binary),
+        9 => decode::<9>(binary),
+        10 => decode::<10>(binary),
+        11 => decode::<11>(binary),
+        12 => decode::<12>(binary),
+        13 => decode::<13>(binary),
+        14 => decode::<14>(binary),
+        15 => decode::<15>(binary),
+        16 => decode::<16>(binary),
+        // Preserve the original handling of a zero-width column.
+        _ => Decimal128Array::from_unary(binary, |b| i128::from_be_bytes(sign_extend_be(b))),
+    }
+}
+
 impl ArrayReader for FixedLenByteArrayReader {
     fn as_any(&self) -> &dyn Any {
         self
@@ -218,9 +259,7 @@ impl ArrayReader for FixedLenByteArrayReader {
                     as ArrayRef
             }
             ArrowType::Decimal128(p, s) => {
-                let f = |b: &[u8]| i128::from_be_bytes(sign_extend_be(b));
-                Arc::new(Decimal128Array::from_unary(&binary, f).with_precision_and_scale(*p, *s)?)
-                    as ArrayRef
+                Arc::new(decode_decimal128(&binary).with_precision_and_scale(*p, *s)?)
             }
             ArrowType::Decimal256(p, s) => {
                 let f = |b: &[u8]| i256::from_be_bytes(sign_extend_be(b));
@@ -626,6 +665,24 @@ mod tests {
 
         buffer.reserve_exact(12);
         assert_eq!(buffer.values_capacity, Some(12));
+    }
+
+    #[test]
+    fn decimal128_signed_values_at_every_width() {
+        for width in 1..=16 {
+            let max = i128::MAX >> (8 * (16 - width));
+            let values = [Some(0), Some(!max), None, Some(-1), Some(max), Some(42)];
+            let bytes = values.map(|v| v.map(|v| v.to_be_bytes()));
+            let binary = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                bytes.iter().map(|v| v.as_ref().map(|v| &v[16 - width..])),
+                width as i32,
+            )
+            .unwrap();
+            let expected = Decimal128Array::from_iter(values);
+            assert_eq!(decode_decimal128(&binary), expected);
+            assert_eq!(decode_decimal128(&binary.slice(1, 4)), expected.slice(1, 4));
+            assert!(decode_decimal128(&binary.slice(0, 0)).is_empty());
+        }
     }
 
     #[test]
