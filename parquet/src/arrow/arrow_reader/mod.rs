@@ -1140,6 +1140,33 @@ impl ArrowReaderMetadata {
         }
     }
 
+    /// Returns what reads the file with `metadata` as this reads its own file, into the same
+    /// Arrow schema: another file with the same Parquet schema, or the same file whose
+    /// metadata has since got its page index.
+    ///
+    /// [`Self::try_new`] derives the Arrow schema, and how each column is decoded, from every
+    /// column of the Parquet schema, which takes a while for a file of many columns. Both are
+    /// shared here instead. The key-value metadata of `metadata` is not looked at: the caller
+    /// knows that it embeds the same Arrow schema, if this one was read from there.
+    ///
+    /// # Errors
+    ///
+    /// If the Parquet schemas differ.
+    pub fn with_metadata(&self, metadata: Arc<ParquetMetaData>) -> Result<Self> {
+        let own = self.metadata.file_metadata().schema_descr();
+        let other = metadata.file_metadata().schema_descr();
+        if !std::ptr::eq(own, other) && own.root_schema() != other.root_schema() {
+            return Err(general_err!(
+                "The metadata is of a file with another Parquet schema"
+            ));
+        }
+        Ok(Self {
+            metadata,
+            schema: Arc::clone(&self.schema),
+            fields: self.fields.clone(),
+        })
+    }
+
     fn with_supplied_schema(
         metadata: Arc<ParquetMetaData>,
         supplied_schema: SchemaRef,
